@@ -1,0 +1,3241 @@
+use std::path::{Path, PathBuf};
+
+use crate::buffer::{Buffer, BufferId};
+use crate::editor::{Editor, PrefixArg};
+use crate::keymap::{self, ALL_COMMANDS, CommandId, Key, KeyStroke};
+use crate::layout::{self, RowSpan, ViewMetrics};
+use crate::minibuffer::{self, MinibufferMode};
+use crate::modes::ModeId;
+use crate::search::{ISearchState, QueryReplaceState, SearchDir};
+use crate::window::SplitDir;
+
+pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
+    let raw_count = arg.map(PrefixArg::count).unwrap_or(1);
+    let count = raw_count.unsigned_abs() as usize;
+
+    // Non-undo/redo commands break the undo chain (GNU Emacs semantics).
+    if !matches!(cmd, CommandId::Undo | CommandId::Redo) {
+        ed.active_buffer_mut().undo.break_undo_chain();
+    }
+
+    // Break undo coalescing on non-self-insert commands.
+    if !matches!(cmd, CommandId::SelfInsert | CommandId::Undo | CommandId::Redo) {
+        ed.active_buffer_mut().undo.push_boundary();
+    }
+
+    // Reset recenter cycle unless repeating `C-l`.
+    if cmd != CommandId::RecenterTopBottom {
+        ed.last_recenter = 0;
+    }
+
+    // Reset goal column unless vertical motion.
+    if !matches!(cmd, CommandId::NextLine | CommandId::PreviousLine)
+        && let Some(w) = ed.windows.find_mut(ed.active_window)
+    {
+        w.goal_col = None;
+    }
+
+    // Delete Selection mode: an active region is replaced by insertion
+    // commands, deleted by deletion commands, and killed by kill commands.
+    let has_selection = ed.delete_selection_mode
+        && !ed.active_buffer().read_only
+        && ed
+            .active_buffer()
+            .active_region()
+            .is_some_and(|(lo, hi)| lo < hi);
+    if has_selection {
+        match cmd {
+            CommandId::DeleteChar | CommandId::BackwardDeleteChar => {
+                delete_region_if_active(ed);
+                ed.last_command = Some(cmd);
+                ed.ensure_active_visible();
+                return;
+            }
+            CommandId::KillWord | CommandId::BackwardKillWord | CommandId::KillLine => {
+                let append = matches!(
+                    ed.last_command,
+                    Some(CommandId::KillLine | CommandId::KillWord | CommandId::KillRegion)
+                );
+                if let Some((lo, hi)) = ed.active_buffer().active_region() {
+                    let killed = ed.active_buffer_mut().delete(lo, hi);
+                    ed.active_buffer_mut().deactivate_mark();
+                    ed.push_kill(killed, append, false);
+                }
+                ed.last_command = Some(cmd);
+                ed.ensure_active_visible();
+                return;
+            }
+            CommandId::Newline | CommandId::Yank => {
+                delete_region_if_active(ed);
+            }
+            _ => {}
+        }
+    }
+
+    match cmd {
+        // --- Motion ---
+        CommandId::ForwardChar => {
+            let buf = ed.active_buffer_mut();
+            for _ in 0..count {
+                buf.point = if raw_count < 0 {
+                    buf.text.prev_char_boundary(buf.point)
+                } else {
+                    buf.text.next_char_boundary(buf.point)
+                };
+            }
+        }
+        CommandId::BackwardChar => {
+            let buf = ed.active_buffer_mut();
+            for _ in 0..count {
+                buf.point = if raw_count < 0 {
+                    buf.text.next_char_boundary(buf.point)
+                } else {
+                    buf.text.prev_char_boundary(buf.point)
+                };
+            }
+        }
+        CommandId::NextLine => {
+            move_vertical(ed, raw_count as isize);
+            if ed.active_buffer().major_mode == ModeId::Dired {
+                snap_dired_point_to_filename(ed);
+            }
+        }
+        CommandId::PreviousLine => {
+            move_vertical(ed, -(raw_count as isize));
+            if ed.active_buffer().major_mode == ModeId::Dired {
+                snap_dired_point_to_filename(ed);
+            }
+        }
+        CommandId::BeginningOfLine => {
+            let buf = ed.active_buffer_mut();
+            let line = buf.text.byte_to_line(buf.point);
+            buf.point = buf.text.line_start(line);
+        }
+        CommandId::EndOfLine => {
+            let buf = ed.active_buffer_mut();
+            let line = buf.text.byte_to_line(buf.point);
+            let (_, end) = buf.text.line_range(line);
+            buf.point = end;
+        }
+        CommandId::ForwardWord => {
+            let buf = ed.active_buffer_mut();
+            for _ in 0..count {
+                buf.point = if raw_count < 0 {
+                    find_word_start(buf, buf.point)
+                } else {
+                    find_word_end(buf, buf.point)
+                };
+            }
+        }
+        CommandId::BackwardWord => {
+            let buf = ed.active_buffer_mut();
+            for _ in 0..count {
+                buf.point = if raw_count < 0 {
+                    find_word_end(buf, buf.point)
+                } else {
+                    find_word_start(buf, buf.point)
+                };
+            }
+        }
+        CommandId::BeginningOfBuffer => {
+            let buf = ed.active_buffer_mut();
+            buf.set_mark(buf.point);
+            buf.deactivate_mark();
+            buf.point = 0;
+        }
+        CommandId::EndOfBuffer => {
+            let buf = ed.active_buffer_mut();
+            buf.set_mark(buf.point);
+            buf.deactivate_mark();
+            buf.point = buf.text.len();
+        }
+        CommandId::ScrollUpCommand => {
+            let h = ed
+                .windows
+                .find(ed.active_window)
+                .map(|w| w.rect.text_height())
+                .unwrap_or(20)
+                .saturating_sub(2)
+                .max(1);
+            let delta = if raw_count < 0 {
+                -((h * count) as isize)
+            } else {
+                (h * count) as isize
+            };
+            move_vertical(ed, delta);
+            ed.recenter_active_window(1);
+        }
+        CommandId::ScrollDownCommand => {
+            let h = ed
+                .windows
+                .find(ed.active_window)
+                .map(|w| w.rect.text_height())
+                .unwrap_or(20)
+                .saturating_sub(2)
+                .max(1);
+            let delta = if raw_count < 0 {
+                (h * count) as isize
+            } else {
+                -((h * count) as isize)
+            };
+            move_vertical(ed, delta);
+            ed.recenter_active_window(1);
+        }
+        CommandId::RecenterTopBottom => {
+            let mode = ed.last_recenter;
+            ed.last_recenter = (ed.last_recenter + 1) % 3;
+            ed.recenter_active_window(mode);
+        }
+        CommandId::GotoLine => {
+            if let Some(PrefixArg::Numeric(n)) = arg {
+                goto_line(ed, n.max(1) as usize);
+            } else {
+                ed.open_minibuffer(MinibufferMode::GotoLine, "Goto line: ", "");
+            }
+        }
+        CommandId::ForwardParagraph => {
+            let buf = ed.active_buffer_mut();
+            let total = buf.text.line_count();
+            let mut line = buf.text.byte_to_line(buf.point);
+            while line < total && buf.text.line_text(line).trim().is_empty() {
+                line += 1;
+            }
+            while line < total && !buf.text.line_text(line).trim().is_empty() {
+                line += 1;
+            }
+            buf.point = if line < total {
+                buf.text.line_start(line)
+            } else {
+                buf.text.len()
+            };
+        }
+        CommandId::BackwardParagraph => {
+            let buf = ed.active_buffer_mut();
+            let mut line = buf.text.byte_to_line(buf.point);
+            while line > 0 && buf.text.line_text(line).trim().is_empty() {
+                line -= 1;
+            }
+            while line > 0 && !buf.text.line_text(line - 1).trim().is_empty() {
+                line -= 1;
+            }
+            buf.point = buf.text.line_start(line);
+        }
+
+        // --- Editing ---
+        CommandId::Newline => {
+            if check_ro(ed) {
+                return;
+            }
+            if raw_count <= 0 {
+                return;
+            }
+            let s = "\n".repeat(count);
+            ed.active_buffer_mut().insert_at_point(&s, false);
+            ed.active_buffer_mut().deactivate_mark();
+        }
+        CommandId::OpenLine => {
+            if check_ro(ed) {
+                return;
+            }
+            if raw_count <= 0 {
+                return;
+            }
+            let pt = ed.active_buffer().point;
+            let s = "\n".repeat(count);
+            ed.active_buffer_mut().insert(pt, &s, false);
+        }
+        CommandId::DeleteChar => {
+            if check_ro(ed) {
+                return;
+            }
+            let buf = ed.active_buffer_mut();
+            if raw_count < 0 {
+                let end = buf.point;
+                let mut start = end;
+                for _ in 0..count {
+                    start = buf.text.prev_char_boundary(start);
+                }
+                buf.delete(start, end);
+            } else {
+                let start = buf.point;
+                let mut end = start;
+                for _ in 0..count {
+                    end = buf.text.next_char_boundary(end);
+                }
+                buf.delete(start, end);
+            }
+            buf.deactivate_mark();
+        }
+        CommandId::BackwardDeleteChar => {
+            if check_ro(ed) {
+                return;
+            }
+            let buf = ed.active_buffer_mut();
+            if raw_count < 0 {
+                let start = buf.point;
+                let mut end = start;
+                for _ in 0..count {
+                    end = buf.text.next_char_boundary(end);
+                }
+                buf.delete(start, end);
+            } else {
+                let end = buf.point;
+                let mut start = end;
+                for _ in 0..count {
+                    start = buf.text.prev_char_boundary(start);
+                }
+                buf.delete(start, end);
+            }
+            buf.deactivate_mark();
+        }
+        CommandId::KillWord => {
+            if check_ro(ed) {
+                return;
+            }
+            if raw_count < 0 {
+                execute(
+                    ed,
+                    CommandId::BackwardKillWord,
+                    Some(PrefixArg::Numeric(-raw_count)),
+                );
+                return;
+            }
+            let append = matches!(
+                ed.last_command,
+                Some(CommandId::KillLine | CommandId::KillWord | CommandId::KillRegion)
+            );
+            let buf = ed.active_buffer_mut();
+            let start = buf.point;
+            let mut end = start;
+            for _ in 0..count {
+                end = find_word_end(buf, end);
+            }
+            let killed = buf.delete(start, end);
+            ed.push_kill(killed, append, false);
+        }
+        CommandId::BackwardKillWord => {
+            if check_ro(ed) {
+                return;
+            }
+            if raw_count < 0 {
+                execute(
+                    ed,
+                    CommandId::KillWord,
+                    Some(PrefixArg::Numeric(-raw_count)),
+                );
+                return;
+            }
+            let prepend = matches!(ed.last_command, Some(CommandId::BackwardKillWord));
+            let buf = ed.active_buffer_mut();
+            let end = buf.point;
+            let mut start = end;
+            for _ in 0..count {
+                start = find_word_start(buf, start);
+            }
+            let killed = buf.delete(start, end);
+            ed.push_kill(killed, false, prepend);
+        }
+        CommandId::KillLine => {
+            if check_ro(ed) {
+                return;
+            }
+            let append = matches!(
+                ed.last_command,
+                Some(CommandId::KillLine | CommandId::KillWord | CommandId::KillRegion)
+            );
+            let buf = ed.active_buffer_mut();
+            let start = buf.point;
+            let line = buf.text.byte_to_line(start);
+            let (_, line_end) = buf.text.line_range(line);
+            let (_, line_end_nl) = buf.text.line_range_with_nl(line);
+            let end = if start == line_end {
+                line_end_nl
+            } else {
+                line_end
+            };
+            let killed = buf.delete(start, end);
+            ed.push_kill(killed, append, false);
+        }
+        CommandId::TransposeChars => {
+            if check_ro(ed) {
+                return;
+            }
+            let buf = ed.active_buffer_mut();
+            let len = buf.text.len();
+            if len < 2 {
+                return;
+            }
+            let p = if buf.point == len {
+                buf.text.prev_char_boundary(buf.point)
+            } else {
+                buf.point
+            };
+            if p == 0 {
+                return;
+            }
+            let prev = buf.text.prev_char_boundary(p);
+            let next = buf.text.next_char_boundary(p);
+            let a = buf.text.slice_to_string(prev, p);
+            let b = buf.text.slice_to_string(p, next);
+            buf.delete(prev, next);
+            buf.insert(prev, &format!("{b}{a}"), false);
+            buf.point = next.min(buf.text.len());
+        }
+        CommandId::TransposeWords => {
+            if check_ro(ed) {
+                return;
+            }
+            let buf = ed.active_buffer_mut();
+            let w2_end = find_word_end(buf, buf.point);
+            let w2_start = find_word_start(buf, w2_end);
+            let w1_start = find_word_start(buf, w2_start);
+            let w1_end = find_word_end(buf, w1_start);
+            if w1_end <= w2_start && w1_start < w1_end && w2_start < w2_end {
+                let w1 = buf.text.slice_to_string(w1_start, w1_end);
+                let mid = buf.text.slice_to_string(w1_end, w2_start);
+                let w2 = buf.text.slice_to_string(w2_start, w2_end);
+                buf.delete(w1_start, w2_end);
+                buf.insert(w1_start, &format!("{w2}{mid}{w1}"), false);
+                buf.point = w2_end.min(buf.text.len());
+            }
+        }
+        CommandId::UpcaseWord => transform_word(ed, WordCase::Upper),
+        CommandId::DowncaseWord => transform_word(ed, WordCase::Lower),
+        CommandId::CapitalizeWord => transform_word(ed, WordCase::Capitalize),
+        CommandId::QuotedInsert => {
+            ed.awaiting_quoted_insert = true;
+            ed.echo_msg = Some("C-q-".to_string());
+            return;
+        }
+        CommandId::DeleteHorizontalSpace => {
+            if check_ro(ed) {
+                return;
+            }
+            let (s, e) = horiz_ws_bounds(ed.active_buffer());
+            ed.active_buffer_mut().delete(s, e);
+        }
+        CommandId::JustOneSpace => {
+            if check_ro(ed) {
+                return;
+            }
+            let (s, e) = horiz_ws_bounds(ed.active_buffer());
+            let buf = ed.active_buffer_mut();
+            buf.delete(s, e);
+            buf.insert(s, " ", false);
+            buf.point = s + 1;
+        }
+        CommandId::FillParagraph => {
+            if check_ro(ed) {
+                return;
+            }
+            fill_paragraph(ed);
+        }
+        CommandId::DuplicateLine => {
+            if check_ro(ed) {
+                return;
+            }
+            let buf = ed.active_buffer_mut();
+            for _ in 0..count {
+                let line = buf.text.byte_to_line(buf.point);
+                let (ls, le) = buf.text.line_range(line);
+                let (_, le_nl) = buf.text.line_range_with_nl(line);
+                let text = buf.text.slice_to_string(ls, le);
+                let col_off = buf.point - ls;
+                let (insert_at, payload, new_start) = if le_nl > le {
+                    (le_nl, format!("{text}\n"), le_nl)
+                } else {
+                    (le_nl, format!("\n{text}"), le_nl + 1)
+                };
+                buf.insert(insert_at, &payload, false);
+                buf.point = (new_start + col_off).min(buf.text.len());
+            }
+        }
+        CommandId::MoveLineUp => {
+            move_current_line(ed, false, count);
+        }
+        CommandId::MoveLineDown => {
+            move_current_line(ed, true, count);
+        }
+        CommandId::CommentDwiM => {
+            comment_dwim(ed);
+        }
+        CommandId::IndentForTab => {
+            if check_ro(ed) {
+                return;
+            }
+            let buf = ed.active_buffer_mut();
+            if buf.indent_tabs_mode {
+                buf.insert_at_point("\t", false);
+            } else {
+                let (_, col) = buf.text.byte_to_line_col(buf.point);
+                let tw = buf.tab_width.max(1);
+                let spaces = tw - (col % tw);
+                buf.insert_at_point(&" ".repeat(spaces), false);
+            }
+        }
+
+        // --- Region & Kill Ring ---
+        CommandId::SetMark => {
+            let pt = ed.active_buffer().point;
+            ed.active_buffer_mut().set_mark(pt);
+            ed.message("Mark set");
+        }
+        CommandId::MarkSexp => {
+            mark_sexp(ed, count);
+        }
+        CommandId::ExchangePointAndMark => {
+            let buf = ed.active_buffer_mut();
+            if let Some(m) = buf.mark {
+                let old_pt = buf.point;
+                buf.point = m.min(buf.text.len());
+                buf.mark = Some(old_pt);
+                buf.mark_active = true;
+            } else {
+                ed.message("No mark set in this buffer");
+            }
+        }
+        CommandId::MarkWholeBuffer => {
+            let buf = ed.active_buffer_mut();
+            buf.mark = Some(buf.text.len());
+            buf.mark_active = true;
+            buf.point = 0;
+        }
+        CommandId::KillRegion => {
+            if check_ro(ed) {
+                return;
+            }
+            let Some((lo, hi)) = ed.active_buffer().region_bounds() else {
+                ed.message("The mark is not set now, so there is no region");
+                return;
+            };
+            let append = matches!(
+                ed.last_command,
+                Some(CommandId::KillLine | CommandId::KillWord | CommandId::KillRegion)
+            );
+            let killed = ed.active_buffer_mut().delete(lo, hi);
+            ed.active_buffer_mut().deactivate_mark();
+            ed.push_kill(killed, append, false);
+        }
+        CommandId::CopyRegionAsKill => {
+            let Some((lo, hi)) = ed.active_buffer().region_bounds() else {
+                ed.message("The mark is not set now, so there is no region");
+                return;
+            };
+            let text = ed.active_buffer().text.slice_to_string(lo, hi);
+            ed.active_buffer_mut().deactivate_mark();
+            ed.push_kill(text, false, false);
+        }
+        CommandId::Yank => {
+            if check_ro(ed) {
+                return;
+            }
+            // Smart clipboard integration: if another application changed the
+            // clipboard since our last kill/yank, import it as the newest kill.
+            if let Some(clip) = ed.clipboard.paste()
+                && !clip.is_empty()
+                && ed.clipboard_last.as_deref() != Some(clip.as_str())
+            {
+                ed.clipboard_last = Some(clip.clone());
+                ed.kill_ring.push(clip, false, false);
+            }
+            let Some(text) = ed.kill_ring.yank().map(str::to_string) else {
+                ed.message("Kill ring is empty");
+                return;
+            };
+            let buf = ed.active_buffer_mut();
+            let start = buf.point;
+            buf.insert_at_point(&text, false);
+            // Mark the start of the yanked text after insertion (insertion
+            // would otherwise shift a mark placed at the insertion point).
+            buf.set_mark(start);
+            buf.deactivate_mark();
+        }
+        CommandId::YankPop => {
+            if check_ro(ed) {
+                return;
+            }
+            if !matches!(ed.last_command, Some(CommandId::Yank | CommandId::YankPop)) {
+                ed.message("Previous command was not a yank");
+                return;
+            }
+            let Some(text) = ed.kill_ring.yank_pop().map(str::to_string) else {
+                return;
+            };
+            let Some((lo, hi)) = ed.active_buffer().region_bounds() else {
+                return;
+            };
+            let buf = ed.active_buffer_mut();
+            buf.delete(lo, hi);
+            buf.point = lo;
+            buf.insert_at_point(&text, false);
+            buf.mark = Some(lo);
+            buf.deactivate_mark();
+        }
+
+        // --- Undo ---
+        CommandId::Undo => {
+            if check_ro(ed) {
+                return;
+            }
+            if ed.active_buffer_mut().undo() {
+                ed.message("Undo!");
+            } else {
+                ed.message("No further undo information");
+            }
+        }
+        CommandId::Redo => {
+            if check_ro(ed) {
+                return;
+            }
+            if ed.active_buffer_mut().redo() {
+                ed.message("Redo!");
+            } else {
+                ed.message("No further redo information");
+            }
+        }
+
+        // --- Files & Buffers ---
+        CommandId::FindFile => {
+            let initial = dir_with_slash(&ed.active_buffer_dir());
+            ed.open_minibuffer(MinibufferMode::FindFile, "Find file: ", &initial);
+        }
+        CommandId::FindFileAtPoint => {
+            find_file_at_point(ed);
+        }
+        CommandId::SaveBuffer => {
+            if ed.active_buffer().major_mode == ModeId::Wdired {
+                execute(ed, CommandId::WdiredFinishEdit, None);
+                return;
+            }
+            if ed.active_buffer().path.is_none() {
+                ed.open_minibuffer(MinibufferMode::WriteFile, "File to save in: ", "");
+                return;
+            }
+            if ed.whitespace_mode {
+                ed.active_buffer_mut().delete_trailing_whitespace();
+            }
+            match ed.active_buffer_mut().save() {
+                Ok(bytes) => {
+                    let name = ed
+                        .active_buffer()
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    ed.message(format!("Wrote {name} ({bytes} bytes)"));
+                }
+                Err(e) => ed.message(format!("Save failed: {e}")),
+            }
+        }
+        CommandId::WriteFile => {
+            let initial = ed
+                .active_buffer()
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            ed.open_minibuffer(MinibufferMode::WriteFile, "Write file: ", &initial);
+        }
+        CommandId::SaveSomeBuffers => {
+            let mut saved = 0usize;
+            let trim = ed.whitespace_mode;
+            for b in &mut ed.buffers {
+                if !b.modified || b.path.is_none() || b.read_only {
+                    continue;
+                }
+                if trim {
+                    b.delete_trailing_whitespace();
+                }
+                if b.save().is_ok() {
+                    saved += 1;
+                }
+            }
+            ed.message(format!("Saved {saved} buffer(s)"));
+        }
+        CommandId::RevertBuffer => {
+            if ed.active_buffer().major_mode == ModeId::Wdired {
+                ed.message("Cannot revert during wdired editing; abort or commit first");
+            } else if ed.active_buffer().dired.is_some() {
+                dired_refresh_buffer(ed);
+                ed.message("Reverted from disk");
+            } else if ed.active_buffer().path.is_none() {
+                ed.message("Buffer has no file");
+            } else {
+                match ed.active_buffer_mut().revert_from_disk() {
+                    Ok(()) => {
+                        ed.message("Reverted from disk");
+                        ed.ensure_active_visible();
+                    }
+                    Err(e) => ed.message(format!("Revert failed: {e}")),
+                }
+            }
+        }
+        CommandId::SwitchToBuffer => {
+            ed.open_minibuffer(MinibufferMode::SwitchBuffer, "Switch to buffer: ", "");
+        }
+        CommandId::KillBuffer => {
+            let cur_name = ed.active_buffer().name.clone();
+            ed.open_minibuffer(
+                MinibufferMode::KillBuffer,
+                format!("Kill buffer (default {cur_name}): "),
+                "",
+            );
+        }
+        CommandId::ListBuffers => {
+            let mut out = String::from("CRM  Buffer                Size  Mode           File\n");
+            out.push_str("---  ------                ----  ----           ----\n");
+            for b in &ed.buffers {
+                let cur = if b.id == ed.active_buffer_id() { '.' } else { ' ' };
+                let ro = if b.read_only { '%' } else { ' ' };
+                let mod_c = if b.modified { '*' } else { ' ' };
+                let file = b
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{cur}{ro}{mod_c}  {:<20} {:>5}  {:<14} {file}\n",
+                    b.name,
+                    b.text.len(),
+                    b.major_mode.name()
+                ));
+            }
+            ed.show_special_buffer("*Buffer List*", ModeId::BufferList, &out);
+        }
+        CommandId::ReadOnlyMode => {
+            let mode = ed.active_buffer().major_mode;
+            if mode == ModeId::Dired {
+                execute(ed, CommandId::WdiredChangeToWdiredMode, None);
+                return;
+            }
+            if mode == ModeId::Wdired {
+                execute(ed, CommandId::WdiredAbortChanges, None);
+                return;
+            }
+            let ro = !ed.active_buffer().read_only;
+            ed.active_buffer_mut().read_only = ro;
+            ed.message(if ro {
+                "Read-Only mode enabled"
+            } else {
+                "Read-Only mode disabled"
+            });
+        }
+        CommandId::InsertFile => {
+            ed.open_minibuffer(MinibufferMode::InsertFile, "Insert file: ", "");
+        }
+
+        // --- Windows ---
+        CommandId::SplitWindowBelow => {
+            let new_id = ed.alloc_window_id();
+            let point = ed.active_buffer().point;
+            if ed.windows.split(ed.active_window, SplitDir::Horizontal, new_id)
+                && let Some(w) = ed.windows.find_mut(new_id)
+            {
+                w.point = point;
+            }
+            ed.layout();
+        }
+        CommandId::SplitWindowRight => {
+            let new_id = ed.alloc_window_id();
+            let point = ed.active_buffer().point;
+            if ed.windows.split(ed.active_window, SplitDir::Vertical, new_id)
+                && let Some(w) = ed.windows.find_mut(new_id)
+            {
+                w.point = point;
+            }
+            ed.layout();
+        }
+        CommandId::DeleteWindow => {
+            if let Some(next_id) = ed.windows.delete(ed.active_window) {
+                ed.active_window = next_id;
+                ed.restore_active_point_from_window();
+                ed.note_active_buffer();
+                ed.layout();
+            } else {
+                ed.message("Attempt to delete sole ordinary window");
+            }
+        }
+        CommandId::DeleteOtherWindows => {
+            if let Some(mut w) = ed.windows.find(ed.active_window).cloned() {
+                w.point = ed.active_buffer().point;
+                ed.windows = crate::window::WindowNode::single(w);
+                ed.layout();
+            }
+        }
+        CommandId::OtherWindow => {
+            let mut ids = Vec::new();
+            ed.windows.collect_ids(&mut ids);
+            if ids.len() > 1
+                && let Some(pos) = ids.iter().position(|&id| id == ed.active_window)
+            {
+                let step = raw_count.rem_euclid(ids.len() as i64) as usize;
+                let next = ids[(pos + step) % ids.len()];
+                ed.select_window(next);
+            }
+        }
+        CommandId::EnlargeWindow => {
+            ed.windows.resize(ed.active_window, SplitDir::Horizontal, 0.05);
+            ed.layout();
+        }
+        CommandId::EnlargeWindowHorizontally => {
+            ed.windows.resize(ed.active_window, SplitDir::Vertical, 0.05);
+            ed.layout();
+        }
+        CommandId::ShrinkWindowHorizontally => {
+            ed.windows.resize(ed.active_window, SplitDir::Vertical, -0.05);
+            ed.layout();
+        }
+        CommandId::BalanceWindows => {
+            ed.windows.balance();
+            ed.layout();
+        }
+
+        // --- Search & Replace ---
+        CommandId::ISearchForward => start_isearch(ed, SearchDir::Forward, false),
+        CommandId::ISearchBackward => start_isearch(ed, SearchDir::Backward, false),
+        CommandId::ISearchForwardRegexp => start_isearch(ed, SearchDir::Forward, true),
+        CommandId::ISearchBackwardRegexp => start_isearch(ed, SearchDir::Backward, true),
+        CommandId::QueryReplace => {
+            ed.open_minibuffer(MinibufferMode::QueryReplaceSearch, "Query replace: ", "");
+        }
+        CommandId::QueryReplaceRegexp => {
+            let mut mb =
+                crate::minibuffer::Minibuffer::new(MinibufferMode::QueryReplaceSearch, "Query replace regexp: ", "");
+            mb.extra = Some("regex".to_string());
+            ed.minibuffer = Some(mb);
+            refresh_minibuffer_completions(ed);
+        }
+
+        // --- Help & Meta ---
+        CommandId::ExecuteExtendedCommand => {
+            ed.open_minibuffer(MinibufferMode::ExecuteExtended, "M-x ", "");
+        }
+        CommandId::DescribeKey => {
+            ed.awaiting_describe_key = true;
+            ed.pending_keys.clear();
+            ed.echo_msg = Some("Describe key: ".to_string());
+            return;
+        }
+        CommandId::DescribeCommand => {
+            ed.open_minibuffer(MinibufferMode::DescribeCommand, "Describe command: ", "");
+        }
+        CommandId::LoadTheme => {
+            ed.open_minibuffer(MinibufferMode::SelectTheme, "Load theme: ", "");
+        }
+        CommandId::DescribeBindings => {
+            let mut out = String::from("Global Bindings:\nkey             binding\n---             -------\n");
+            for (seq, cid) in ed.global_keymap.collect_bindings() {
+                let name = keymap::command_spec(cid).map(|s| s.name).unwrap_or("?");
+                out.push_str(&format!("{seq:<15} {name}\n"));
+            }
+            ed.show_special_buffer("*Help*", ModeId::Help, &out);
+        }
+        CommandId::DescribeMode => {
+            let mode = ed.active_buffer().major_mode;
+            let text = format!("{} mode\n\n{}\n", mode.name(), mode.doc());
+            ed.show_special_buffer("*Help*", ModeId::Help, &text);
+        }
+
+        // --- Control & Macros ---
+        CommandId::KeyboardQuit => {
+            ed.message("Quit");
+        }
+        CommandId::UniversalArgument => {
+            let next = match arg.or(ed.prefix_arg) {
+                Some(PrefixArg::Universal(p)) => PrefixArg::Universal(p.saturating_add(1)),
+                Some(PrefixArg::Numeric(n)) => PrefixArg::Numeric(n.saturating_mul(4)),
+                Some(PrefixArg::Negative) => PrefixArg::Negative,
+                None => PrefixArg::Universal(1),
+            };
+            ed.prefix_arg = Some(next);
+            ed.prefix_building = true;
+            ed.echo_msg = Some(format!("C-u ({})", ed.prefix_arg.unwrap().count()));
+            return;
+        }
+        CommandId::SaveBuffersKillTerminal => {
+            let dirty = ed.buffers.iter().any(|b| b.modified && b.path.is_some());
+            if dirty {
+                ed.open_minibuffer(
+                    MinibufferMode::YesNoQuit,
+                    "Modified buffers exist; exit anyway? (yes/no) ",
+                    "",
+                );
+            } else {
+                ed.quit = true;
+            }
+        }
+        CommandId::SuspendFrame => {
+            ed.suspend = true;
+        }
+        CommandId::StartKbdMacro => {
+            ed.macro_recording = Some(Vec::new());
+            ed.message("Defining kbd macro...");
+        }
+        CommandId::EndKbdMacro => {
+            if let Some(mut rec) = ed.macro_recording.take() {
+                // Strip the trailing `C-x )` that stopped recording.
+                if rec.len() >= 2 {
+                    rec.truncate(rec.len() - 2);
+                }
+                ed.last_macro = rec;
+                ed.message("Keyboard macro defined");
+            } else {
+                ed.message("Not defining kbd macro");
+            }
+        }
+        CommandId::CallLastKbdMacro => {
+            if ed.last_macro.is_empty() {
+                ed.message("No kbd macro has been defined");
+                return;
+            }
+            let seq = ed.last_macro.clone();
+            ed.replaying_macro = true;
+            for _ in 0..count {
+                for k in &seq {
+                    ed.handle_key(*k);
+                }
+            }
+            ed.replaying_macro = false;
+        }
+        CommandId::ToggleLineNumbers => {
+            ed.show_line_numbers = !ed.show_line_numbers;
+            ed.message(if ed.show_line_numbers {
+                "Line numbers enabled"
+            } else {
+                "Line numbers disabled"
+            });
+        }
+        CommandId::DeleteSelectionMode => {
+            ed.delete_selection_mode = !ed.delete_selection_mode;
+            ed.message(if ed.delete_selection_mode {
+                "Delete-Selection mode enabled"
+            } else {
+                "Delete-Selection mode disabled"
+            });
+        }
+        CommandId::WhitespaceMode => {
+            ed.whitespace_mode = !ed.whitespace_mode;
+            ed.message(if ed.whitespace_mode {
+                "Whitespace mode enabled"
+            } else {
+                "Whitespace mode disabled"
+            });
+        }
+        CommandId::DeleteTrailingWhitespace => {
+            if check_ro(ed) {
+                return;
+            }
+            let removed = ed.active_buffer_mut().delete_trailing_whitespace();
+            if removed == 0 {
+                ed.message("No trailing whitespace");
+            } else {
+                ed.message(format!("Deleted {removed} trailing whitespace char(s)"));
+            }
+        }
+        CommandId::ToggleTruncateLines => {
+            ed.truncate_lines = !ed.truncate_lines;
+            ed.message(if ed.truncate_lines {
+                "Truncate lines enabled"
+            } else {
+                "Truncate lines disabled"
+            });
+        }
+        CommandId::Dired => {
+            let initial = dir_with_slash(&ed.active_buffer_dir());
+            ed.open_minibuffer(MinibufferMode::DiredDir, "Dired (directory): ", &initial);
+        }
+        CommandId::DiredJump => {
+            let (dir, target_name) = if let Some(dired) = ed.active_buffer().dired.as_ref() {
+                let parent = dired
+                    .dir
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| dired.dir.clone());
+                let name = dired
+                    .dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
+                (parent, name)
+            } else if let Some(path) = ed.active_buffer().path.clone() {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
+                (parent, name)
+            } else {
+                (std::path::PathBuf::from("."), None)
+            };
+            if let Err(e) = ed.dired_jump_to_entry(&dir, target_name.as_deref()) {
+                ed.message(e);
+            }
+        }
+        CommandId::DiredDwimTarget => {
+            ed.dired_dwim_target = !ed.dired_dwim_target;
+            ed.message(if ed.dired_dwim_target {
+                "Dired dwim target enabled"
+            } else {
+                "Dired dwim target disabled"
+            });
+        }
+        CommandId::WdiredChangeToWdiredMode => {
+            enter_wdired(ed);
+        }
+        CommandId::WdiredFinishEdit => {
+            finish_wdired(ed);
+        }
+        CommandId::WdiredAbortChanges => {
+            abort_wdired(ed);
+        }
+        CommandId::Compile => {
+            let default_cmd = ed
+                .compilation
+                .as_ref()
+                .map(|c| c.command.clone())
+                .unwrap_or_else(|| "cargo build".to_string());
+            ed.open_minibuffer(MinibufferMode::CompileCommand, "Compile command: ", &default_cmd);
+        }
+        CommandId::Recompile => {
+            if let Some((cmd, dir)) = ed
+                .compilation
+                .as_ref()
+                .map(|c| (c.command.clone(), c.dir.clone()))
+            {
+                start_compilation(ed, &cmd, &dir);
+            } else {
+                execute(ed, CommandId::Compile, None);
+            }
+        }
+        CommandId::NextError => {
+            jump_to_compilation_error(ed, 1);
+        }
+        CommandId::PreviousError => {
+            jump_to_compilation_error(ed, -1);
+        }
+        CommandId::KillCompilation => {
+            if let Some(comp) = ed.compilation.as_mut()
+                && comp.running
+            {
+                if let Some(proc) = comp.proc.take() {
+                    proc.kill();
+                }
+                comp.running = false;
+                append_compilation_line(ed, "\nCompilation killed\n");
+                ed.message("Compilation killed");
+            } else {
+                ed.message("No compilation process running");
+            }
+        }
+        CommandId::SelfInsert => {}
+    }
+
+    ed.last_command = Some(cmd);
+    ed.ensure_active_visible();
+}
+
+fn find_file_at_point(ed: &mut Editor) {
+    let (line_text, offset) = {
+        let point = ed.active_buffer().point;
+        let buf = ed.active_buffer_mut();
+        let line_idx = buf.text.byte_to_line(point);
+        let (line_start, _) = buf.text.line_range(line_idx);
+        let text = buf.text.line_text(line_idx);
+        let offset = point.saturating_sub(line_start).min(text.len());
+        (text, offset)
+    };
+    let Some(target) = crate::ffap::target_at(&line_text, offset) else {
+        ed.message("No file or URL at point");
+        return;
+    };
+    match target {
+        crate::ffap::Target::Url(url) => match crate::ffap::open_url(&url) {
+            Ok(()) => ed.message(format!("Opening {url}")),
+            Err(e) => ed.message(e),
+        },
+        crate::ffap::Target::Local { raw, line, col } => {
+            let base = ed.active_buffer_dir();
+            let path = crate::ffap::resolve_local(&raw, &base);
+            if path.is_dir() {
+                if let Err(e) = ed.open_directory(&path) {
+                    ed.message(e);
+                }
+                return;
+            }
+            if !path.exists() {
+                ed.message(format!("No such file: {}", path.display()));
+                return;
+            }
+            if let Err(e) = ed.open_file(&path) {
+                ed.message(e);
+                return;
+            }
+            if let Some(line_no) = line {
+                let buf = ed.active_buffer_mut();
+                let max_line = buf.text.line_count().saturating_sub(1);
+                let target_line = line_no.saturating_sub(1).min(max_line);
+                let target_col = col.unwrap_or(1).saturating_sub(1);
+                buf.point = buf.text.line_col_to_byte(target_line, target_col);
+                ed.ensure_active_visible();
+            }
+        }
+    }
+}
+
+fn dir_with_slash(dir: &Path) -> String {
+    let s = dir.to_string_lossy();
+    if s.is_empty() || s.ends_with('/') {
+        s.into_owned()
+    } else {
+        format!("{s}/")
+    }
+}
+
+/// Delete the active region when Delete Selection mode is on and the region is
+/// non-empty. Returns `true` if text was deleted. Used by both command
+/// dispatch and self-insert handling in `Editor::handle_key`.
+pub(crate) fn delete_region_if_active(ed: &mut Editor) -> bool {
+    if !ed.delete_selection_mode || ed.active_buffer().read_only {
+        return false;
+    }
+    let Some((lo, hi)) = ed.active_buffer().active_region() else {
+        return false;
+    };
+    if lo >= hi {
+        return false;
+    }
+    ed.active_buffer_mut().delete(lo, hi);
+    ed.active_buffer_mut().deactivate_mark();
+    true
+}
+
+fn move_current_line(ed: &mut Editor, down: bool, count: usize) {
+    if check_ro(ed) {
+        return;
+    }
+    let buf = ed.active_buffer_mut();
+    let initial_line = buf.text.byte_to_line(buf.point);
+    let (initial_start, _) = buf.text.line_range(initial_line);
+    let col_off = buf.point.saturating_sub(initial_start);
+    let mut line = initial_line;
+    for _ in 0..count {
+        let total = buf.text.line_count();
+        let trailing_newline =
+            buf.text.len() > 0 && buf.text.byte_at(buf.text.len() - 1) == b'\n';
+        let last_movable = if trailing_newline {
+            total.saturating_sub(2)
+        } else {
+            total.saturating_sub(1)
+        };
+        if line > last_movable {
+            break;
+        }
+        if down {
+            if line >= last_movable {
+                break;
+            }
+            let (cs, ce) = buf.text.line_range(line);
+            let (ns, ne) = buf.text.line_range(line + 1);
+            let current = buf.text.slice_to_string(cs, ce);
+            let next = buf.text.slice_to_string(ns, ne);
+            let replacement = format!("{next}\n{current}");
+            buf.delete(cs, ne);
+            buf.insert(cs, &replacement, false);
+            line += 1;
+            let (new_start, _) = buf.text.line_range(line);
+            buf.point = (new_start + col_off).min(buf.text.len());
+        } else {
+            if line == 0 {
+                break;
+            }
+            let (ps, pe) = buf.text.line_range(line - 1);
+            let (cs, ce) = buf.text.line_range(line);
+            let prev = buf.text.slice_to_string(ps, pe);
+            let current = buf.text.slice_to_string(cs, ce);
+            let replacement = format!("{current}\n{prev}");
+            buf.delete(ps, ce);
+            buf.insert(ps, &replacement, false);
+            line -= 1;
+            let (new_start, _) = buf.text.line_range(line);
+            buf.point = (new_start + col_off).min(buf.text.len());
+        }
+    }
+}
+
+fn check_ro(ed: &mut Editor) -> bool {
+    if ed.active_buffer().read_only {
+        ed.message("Buffer is read-only");
+        true
+    } else {
+        false
+    }
+}
+
+fn line_visual_layout(
+    buf: &mut Buffer,
+    line: usize,
+    view: &ViewMetrics,
+) -> (usize, String, Vec<RowSpan>) {
+    let (ls, le) = buf.text.line_range(line);
+    let text = buf.text.slice_to_string(ls, le);
+    let rows = layout::layout_line_rows(&text, view.content_width, view.tab_width, view.truncate);
+    (ls, text, rows)
+}
+
+/// Byte offset within `line` for display column `target_col` in `row`.
+fn byte_at_visual_col(line: &str, row: &RowSpan, target_col: usize, tab_width: usize) -> usize {
+    let mut col: usize = 0;
+    let mut last_start = row.start_byte;
+    let end = row.end_byte.min(line.len());
+    let start = row.start_byte.min(end);
+    for (idx, ch) in line[start..end].char_indices() {
+        let abs = start + idx;
+        if col >= target_col {
+            return abs;
+        }
+        last_start = abs;
+        let w = layout::char_display_width(ch, col.min(u16::MAX as usize) as u16, tab_width)
+            as usize;
+        col = col.saturating_add(w);
+    }
+    if row.end_byte >= line.len() {
+        line.len()
+    } else {
+        last_start
+    }
+}
+
+fn move_vertical(ed: &mut Editor, delta: isize) {
+    if delta == 0 {
+        return;
+    }
+    let Some(view) = ed.active_view_metrics() else {
+        return;
+    };
+    let win_id = ed.active_window;
+    let goal = ed.windows.find(win_id).and_then(|w| w.goal_col);
+    let buf_id = ed.active_buffer_id();
+    let buf = ed.buffers.iter_mut().find(|b| b.id == buf_id).unwrap();
+    let len = buf.text.len();
+    let point = buf.point.min(len);
+    let line = buf.text.byte_to_line(point);
+    let (ls, le) = buf.text.line_range(line);
+    let text = buf.text.slice_to_string(ls, le);
+    let (prow, pcol) = layout::point_visual_position(
+        &text,
+        point.saturating_sub(ls),
+        view.content_width,
+        view.tab_width,
+        view.truncate,
+    );
+    let target_col = goal.unwrap_or(pcol as usize);
+    let total_lines = buf.text.line_count();
+
+    let mut cur_line = line;
+    let (mut cur_ls, mut cur_text, mut cur_rows) = line_visual_layout(buf, cur_line, &view);
+    let mut row_idx = prow.min(cur_rows.len().saturating_sub(1));
+    let mut remaining = delta;
+
+    while remaining > 0 {
+        if row_idx + 1 < cur_rows.len() {
+            row_idx += 1;
+            remaining -= 1;
+        } else if cur_line + 1 < total_lines {
+            cur_line += 1;
+            let (l, t, r) = line_visual_layout(buf, cur_line, &view);
+            cur_ls = l;
+            cur_text = t;
+            cur_rows = r;
+            row_idx = 0;
+            remaining -= 1;
+        } else {
+            break;
+        }
+    }
+    while remaining < 0 {
+        if row_idx > 0 {
+            row_idx -= 1;
+            remaining += 1;
+        } else if cur_line > 0 {
+            cur_line -= 1;
+            let (l, t, r) = line_visual_layout(buf, cur_line, &view);
+            cur_ls = l;
+            cur_text = t;
+            cur_rows = r;
+            row_idx = cur_rows.len().saturating_sub(1);
+            remaining += 1;
+        } else {
+            break;
+        }
+    }
+
+    let row = cur_rows
+        .get(row_idx)
+        .copied()
+        .unwrap_or(RowSpan {
+            start_byte: 0,
+            end_byte: cur_text.len(),
+        });
+    let byte_in_line = byte_at_visual_col(&cur_text, &row, target_col, view.tab_width);
+    buf.point = (cur_ls + byte_in_line).min(buf.text.len());
+    if let Some(w) = ed.windows.find_mut(win_id) {
+        w.goal_col = Some(target_col);
+    }
+}
+
+fn goto_line(ed: &mut Editor, line_1based: usize) {
+    let buf = ed.active_buffer_mut();
+    let total = buf.text.line_count();
+    let target = line_1based.saturating_sub(1).min(total.saturating_sub(1));
+    buf.point = buf.text.line_start(target);
+}
+
+fn find_word_end(buf: &Buffer, mut pos: usize) -> usize {
+    let len = buf.text.len();
+    while pos < len {
+        if let Some(c) = buf.text.char_at(pos)
+            && c.is_alphanumeric()
+        {
+            break;
+        }
+        pos = buf.text.next_char_boundary(pos);
+    }
+    while pos < len {
+        if let Some(c) = buf.text.char_at(pos)
+            && !c.is_alphanumeric()
+        {
+            break;
+        }
+        pos = buf.text.next_char_boundary(pos);
+    }
+    pos
+}
+
+fn find_word_start(buf: &Buffer, mut pos: usize) -> usize {
+    while pos > 0 {
+        let prev = buf.text.prev_char_boundary(pos);
+        if let Some(c) = buf.text.char_at(prev)
+            && c.is_alphanumeric()
+        {
+            break;
+        }
+        pos = prev;
+    }
+    while pos > 0 {
+        let prev = buf.text.prev_char_boundary(pos);
+        if let Some(c) = buf.text.char_at(prev)
+            && !c.is_alphanumeric()
+        {
+            break;
+        }
+        pos = prev;
+    }
+    pos
+}
+
+fn find_sexp_end(buf: &Buffer, from: usize) -> usize {
+    let len = buf.text.len();
+    let mut pos = from.min(len);
+    while pos < len {
+        match buf.text.char_at(pos) {
+            Some(c) if c.is_whitespace() => pos = buf.text.next_char_boundary(pos),
+            _ => break,
+        }
+    }
+    if pos >= len {
+        return len;
+    }
+    let Some(start_ch) = buf.text.char_at(pos) else {
+        return len;
+    };
+    let closer = match start_ch {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    };
+    if let Some(close) = closer {
+        let mut depth = 0i32;
+        let mut p = pos;
+        while p < len {
+            let Some(c) = buf.text.char_at(p) else {
+                break;
+            };
+            if c == '"' {
+                // Skip over a double-quoted string literal.
+                p = buf.text.next_char_boundary(p);
+                while p < len {
+                    match buf.text.char_at(p) {
+                        Some('\\') => {
+                            p = buf.text.next_char_boundary(p);
+                            if p < len {
+                                p = buf.text.next_char_boundary(p);
+                            }
+                        }
+                        Some('"') => {
+                            p = buf.text.next_char_boundary(p);
+                            break;
+                        }
+                        Some(_) => p = buf.text.next_char_boundary(p),
+                        None => break,
+                    }
+                }
+                continue;
+            }
+            let next = buf.text.next_char_boundary(p);
+            if c == start_ch {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    return next;
+                }
+            }
+            p = next;
+        }
+        return len;
+    }
+    if start_ch == '"' {
+        let mut p = buf.text.next_char_boundary(pos);
+        while p < len {
+            match buf.text.char_at(p) {
+                Some('\\') => {
+                    p = buf.text.next_char_boundary(p);
+                    if p < len {
+                        p = buf.text.next_char_boundary(p);
+                    }
+                }
+                Some('"') => return buf.text.next_char_boundary(p),
+                Some(_) => p = buf.text.next_char_boundary(p),
+                None => break,
+            }
+        }
+        return len;
+    }
+    // Symbol / word atom: up to whitespace or delimiter.
+    let mut p = pos;
+    while p < len {
+        match buf.text.char_at(p) {
+            Some(c)
+                if !c.is_whitespace()
+                    && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"') =>
+            {
+                p = buf.text.next_char_boundary(p);
+            }
+            _ => break,
+        }
+    }
+    p
+}
+
+fn mark_sexp(ed: &mut Editor, count: usize) {
+    let buf = ed.active_buffer_mut();
+    let extend = buf.mark_active
+        && buf
+            .active_region()
+            .is_some_and(|(lo, hi)| lo < hi);
+    let origin = buf.point;
+    if !extend {
+        let mut end = origin;
+        for _ in 0..count.max(1) {
+            end = find_sexp_end(buf, end);
+        }
+        buf.set_mark(origin);
+        buf.point = end.min(buf.text.len());
+    } else {
+        let mut end = origin;
+        for _ in 0..count.max(1) {
+            end = find_sexp_end(buf, end);
+        }
+        buf.point = end.min(buf.text.len());
+    }
+}
+
+enum WordCase {
+    Upper,
+    Lower,
+    Capitalize,
+}
+
+fn transform_word(ed: &mut Editor, mode: WordCase) {
+    if check_ro(ed) {
+        return;
+    }
+    let buf = ed.active_buffer_mut();
+    let start = buf.point;
+    let end = find_word_end(buf, start);
+    if start >= end {
+        return;
+    }
+    let raw = buf.text.slice_to_string(start, end);
+    let transformed = match mode {
+        WordCase::Upper => raw.to_uppercase(),
+        WordCase::Lower => raw.to_lowercase(),
+        WordCase::Capitalize => {
+            let mut out = String::with_capacity(raw.len());
+            let mut seen_alnum = false;
+            for c in raw.chars() {
+                if !seen_alnum && c.is_alphanumeric() {
+                    out.extend(c.to_uppercase());
+                    seen_alnum = true;
+                } else {
+                    out.extend(c.to_lowercase());
+                }
+            }
+            out
+        }
+    };
+    buf.delete(start, end);
+    buf.insert(start, &transformed, false);
+    buf.point = (start + transformed.len()).min(buf.text.len());
+}
+
+fn horiz_ws_bounds(buf: &Buffer) -> (usize, usize) {
+    let mut s = buf.point;
+    let mut e = buf.point;
+    while s > 0 {
+        let prev = buf.text.prev_char_boundary(s);
+        if matches!(buf.text.char_at(prev), Some(' ' | '\t')) {
+            s = prev;
+        } else {
+            break;
+        }
+    }
+    while e < buf.text.len() {
+        if matches!(buf.text.char_at(e), Some(' ' | '\t')) {
+            e = buf.text.next_char_boundary(e);
+        } else {
+            break;
+        }
+    }
+    (s, e)
+}
+
+fn comment_dwim(ed: &mut Editor) {
+    if check_ro(ed) {
+        return;
+    }
+    let Some(prefix) = ed.active_buffer().major_mode.comment_prefix() else {
+        ed.message("No comment syntax for this mode");
+        return;
+    };
+    let buf = ed.active_buffer_mut();
+    let (start_line, end_line) = if let Some((lo, hi)) = buf.active_region() {
+        let sl = buf.text.byte_to_line(lo);
+        let mut el = buf.text.byte_to_line(hi);
+        if hi > lo && buf.text.line_start(el) == hi {
+            el = el.saturating_sub(1);
+        }
+        (sl, el)
+    } else {
+        let l = buf.text.byte_to_line(buf.point);
+        (l, l)
+    };
+    if end_line < start_line {
+        return;
+    }
+
+    let lines: Vec<String> = (start_line..=end_line)
+        .map(|l| buf.text.line_text(l))
+        .collect();
+    let all_commented = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim_start().starts_with(prefix));
+
+    for line in (start_line..=end_line).rev() {
+        let (ls, le) = buf.text.line_range(line);
+        let text = buf.text.slice_to_string(ls, le);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let indent = text.len() - text.trim_start().len();
+        if all_commented {
+            if let Some(rest) = text[indent..].strip_prefix(prefix) {
+                let remove = prefix.len() + if rest.starts_with(' ') { 1 } else { 0 };
+                buf.delete(ls + indent, ls + indent + remove);
+            }
+        } else {
+            buf.insert(ls + indent, &format!("{prefix} "), false);
+        }
+    }
+}
+
+fn fill_paragraph(ed: &mut Editor) {
+    let buf = ed.active_buffer_mut();
+    let fill_col = buf.fill_column.max(20);
+    let total = buf.text.line_count();
+    let cur_line = buf.text.byte_to_line(buf.point);
+    if buf.text.line_text(cur_line).trim().is_empty() {
+        return;
+    }
+    let mut p_start = cur_line;
+    while p_start > 0 && !buf.text.line_text(p_start - 1).trim().is_empty() {
+        p_start -= 1;
+    }
+    let mut p_end = cur_line;
+    while p_end + 1 < total && !buf.text.line_text(p_end + 1).trim().is_empty() {
+        p_end += 1;
+    }
+    let (s_byte, _) = buf.text.line_range(p_start);
+    let (_, e_byte) = buf.text.line_range(p_end);
+    let raw = buf.text.slice_to_string(s_byte, e_byte);
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    if words.is_empty() {
+        return;
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for w in words {
+        if line.is_empty() {
+            line.push_str(w);
+        } else if line.chars().count() + 1 + w.chars().count() <= fill_col {
+            line.push(' ');
+            line.push_str(w);
+        } else {
+            lines.push(line);
+            line = w.to_string();
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    let refilled = lines.join("\n");
+    buf.delete(s_byte, e_byte);
+    buf.insert(s_byte, &refilled, false);
+    buf.point = (s_byte + refilled.len()).min(buf.text.len());
+}
+
+fn start_isearch(ed: &mut Editor, dir: SearchDir, is_regex: bool) {
+    let pt = ed.active_buffer().point;
+    let top = ed
+        .windows
+        .find(ed.active_window)
+        .map(|w| w.top_byte)
+        .unwrap_or(0);
+    ed.isearch = Some(ISearchState::new(dir, is_regex, pt, top));
+    ed.echo_msg = None;
+}
+
+pub fn handle_isearch_key(ed: &mut Editor, key: KeyStroke) {
+    match key {
+        k if k == KeyStroke::ctrl('s') => {
+            if let Some(is) = ed.isearch.as_mut() {
+                if is.query.is_empty() && !ed.last_search_query.is_empty() {
+                    is.query = ed.last_search_query.clone();
+                }
+                is.dir = SearchDir::Forward;
+            }
+            recompute_isearch(ed, true);
+        }
+        k if k == KeyStroke::ctrl('r') => {
+            if let Some(is) = ed.isearch.as_mut() {
+                if is.query.is_empty() && !ed.last_search_query.is_empty() {
+                    is.query = ed.last_search_query.clone();
+                }
+                is.dir = SearchDir::Backward;
+            }
+            recompute_isearch(ed, true);
+        }
+        k if k == KeyStroke::ctrl('w') => {
+            let word = {
+                let buf = ed.active_buffer();
+                let start = buf.point;
+                let end = find_word_end(buf, start);
+                buf.text.slice_to_string(start, end)
+            };
+            if let Some(is) = ed.isearch.as_mut() {
+                is.query.push_str(&word);
+            }
+            recompute_isearch(ed, false);
+        }
+        k if k.code == Key::Backspace => {
+            if let Some(is) = ed.isearch.as_mut() {
+                is.query.pop();
+            }
+            recompute_isearch(ed, false);
+        }
+        k if k.code == Key::Enter => {
+            if let Some(is) = ed.isearch.take() {
+                if !is.query.is_empty() {
+                    ed.last_search_query = is.query;
+                }
+                ed.active_buffer_mut().set_mark(is.origin_point);
+                ed.active_buffer_mut().deactivate_mark();
+            }
+        }
+        k if !k.ctrl && !k.meta => {
+            if let Key::Char(c) = k.code {
+                if let Some(is) = ed.isearch.as_mut() {
+                    is.query.push(c);
+                }
+                recompute_isearch(ed, false);
+            } else {
+                ed.isearch = None;
+                ed.handle_key(k);
+            }
+        }
+        other => {
+            if let Some(is) = ed.isearch.take()
+                && !is.query.is_empty()
+            {
+                ed.last_search_query = is.query;
+            }
+            ed.handle_key(other);
+        }
+    }
+}
+
+fn recompute_isearch(ed: &mut Editor, advance: bool) {
+    let text = ed.active_buffer().text.to_string();
+    let cur_pt = ed.active_buffer().point;
+    let new_pt = ed
+        .isearch
+        .as_mut()
+        .and_then(|is| is.recompute(&text, cur_pt, advance));
+    if let Some(pt) = new_pt {
+        ed.active_buffer_mut().point = pt.min(text.len());
+        ed.ensure_active_visible();
+    }
+}
+
+pub fn handle_query_replace_key(ed: &mut Editor, key: KeyStroke) {
+    let Some(qr) = ed.query_replace.clone() else {
+        return;
+    };
+    let Some((s, e)) = qr.current else {
+        ed.query_replace = None;
+        return;
+    };
+    if (key.ctrl || key.meta) && key.code != Key::Esc {
+        return;
+    }
+    match key.code {
+        Key::Char('y') | Key::Char(' ') => {
+            let inserted = apply_qr_once(ed, s, e, &qr);
+            advance_qr(ed, s + inserted);
+        }
+        Key::Char('.') => {
+            apply_qr_once(ed, s, e, &qr);
+            let count = ed.query_replace.take().map(|q| q.replaced_count).unwrap_or(1);
+            ed.message(format!("Replaced {count} occurrence(s)"));
+        }
+        Key::Char('!') => {
+            let mut total = qr.replaced_count;
+            let mut pos = s;
+            while let Some((ms, me)) = {
+                let text = ed.active_buffer().text.to_string();
+                let mut tmp = qr.clone();
+                tmp.find_next(&text, pos)
+            } {
+                let matched = ed.active_buffer().text.slice_to_string(ms, me);
+                let repl = qr.expand_replacement(&matched);
+                let buf = ed.active_buffer_mut();
+                buf.delete(ms, me);
+                buf.insert(ms, &repl, false);
+                buf.point = ms + repl.len();
+                pos = if repl.is_empty() {
+                    buf.text.next_char_boundary(ms)
+                } else {
+                    ms + repl.len()
+                };
+                total += 1;
+            }
+            ed.query_replace = None;
+            ed.ensure_active_visible();
+            ed.message(format!("Replaced {total} occurrence(s)"));
+        }
+        Key::Char('n') | Key::Backspace => {
+            let next = if e > s {
+                e
+            } else {
+                ed.active_buffer_mut().text.next_char_boundary(s)
+            };
+            advance_qr(ed, next);
+        }
+        Key::Char('q') | Key::Enter | Key::Esc => {
+            let count = ed.query_replace.take().map(|q| q.replaced_count).unwrap_or(0);
+            ed.message(format!("Replaced {count} occurrence(s)"));
+        }
+        _ => {}
+    }
+}
+
+fn apply_qr_once(ed: &mut Editor, s: usize, e: usize, qr: &QueryReplaceState) -> usize {
+    let matched = ed.active_buffer().text.slice_to_string(s, e);
+    let repl = qr.expand_replacement(&matched);
+    let len = repl.len();
+    let buf = ed.active_buffer_mut();
+    buf.delete(s, e);
+    buf.insert(s, &repl, false);
+    buf.point = s + len;
+    if let Some(q) = ed.query_replace.as_mut() {
+        q.replaced_count += 1;
+    }
+    len
+}
+
+fn advance_qr(ed: &mut Editor, from: usize) {
+    let text = ed.active_buffer().text.to_string();
+    let found = ed
+        .query_replace
+        .as_mut()
+        .and_then(|q| q.find_next(&text, from));
+    if let Some((_, e)) = found {
+        ed.active_buffer_mut().point = e;
+        ed.ensure_active_visible();
+    } else {
+        let count = ed.query_replace.take().map(|q| q.replaced_count).unwrap_or(0);
+        ed.message(format!("Replaced {count} occurrence(s)"));
+    }
+}
+
+pub fn refresh_minibuffer_completions(ed: &mut Editor) {
+    let Some(mini) = ed.minibuffer.as_ref() else {
+        return;
+    };
+    let mode = mini.mode;
+    let val = mini.value();
+    let base_dir = mini.base_dir.clone();
+
+    let candidates = match mode {
+        m if m.is_path_mode() => minibuffer::complete_path_fido(
+            &val,
+            &base_dir,
+            m.includes_current_dir_candidate(),
+        ),
+        MinibufferMode::SwitchBuffer => {
+            let active_id = ed.active_buffer_id();
+            let mut ids: Vec<BufferId> = Vec::new();
+            for id in ed
+                .recent_buffers
+                .iter()
+                .copied()
+                .chain(ed.buffers.iter().map(|b| b.id))
+            {
+                if id != active_id
+                    && !ids.contains(&id)
+                    && ed.buffers.iter().any(|b| b.id == id)
+                {
+                    ids.push(id);
+                }
+            }
+            ids.push(active_id);
+            let items: Vec<minibuffer::CompletionCandidate> = ids
+                .into_iter()
+                .filter_map(|id| ed.buffers.iter().find(|b| b.id == id))
+                .map(|b| minibuffer::CompletionCandidate::same(b.name.clone()))
+                .collect();
+            minibuffer::flex_filter(&val, items)
+        }
+        MinibufferMode::KillBuffer => {
+            let items: Vec<minibuffer::CompletionCandidate> = ed
+                .buffers
+                .iter()
+                .map(|b| minibuffer::CompletionCandidate::same(b.name.clone()))
+                .collect();
+            minibuffer::flex_filter(&val, items)
+        }
+        MinibufferMode::ExecuteExtended | MinibufferMode::DescribeCommand => {
+            let items: Vec<minibuffer::CompletionCandidate> = ALL_COMMANDS
+                .iter()
+                .map(|c| minibuffer::CompletionCandidate::same(c.name))
+                .collect();
+            minibuffer::flex_filter(&val, items)
+        }
+        MinibufferMode::SelectTheme => {
+            let items: Vec<minibuffer::CompletionCandidate> =
+                crate::theme::theme_names()
+                    .into_iter()
+                    .map(minibuffer::CompletionCandidate::same)
+                    .collect();
+            minibuffer::flex_filter(&val, items)
+        }
+        MinibufferMode::YesNoQuit
+        | MinibufferMode::YesNoKillBuffer
+        | MinibufferMode::DiredDeleteConfirm => {
+            let items = vec![
+                minibuffer::CompletionCandidate::same("yes"),
+                minibuffer::CompletionCandidate::same("no"),
+            ];
+            minibuffer::flex_filter(&val, items)
+        }
+        MinibufferMode::GotoLine
+        | MinibufferMode::DiredChmod
+        | MinibufferMode::QueryReplaceSearch
+        | MinibufferMode::QueryReplaceWith => {
+            let items: Vec<minibuffer::CompletionCandidate> = ed
+                .history
+                .get(mode)
+                .iter()
+                .rev()
+                .map(|h| minibuffer::CompletionCandidate::same(h.clone()))
+                .collect();
+            minibuffer::flex_filter(&val, items)
+        }
+        _ => Vec::new(),
+    };
+
+    if let Some(m) = ed.minibuffer.as_mut() {
+        m.set_candidates(candidates);
+    }
+}
+
+pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
+    let mut dirty = false;
+    match key {
+        k if k.code == Key::Enter => {
+            if let Some(m) = ed.minibuffer.as_mut()
+                && m.mode.drills_dir_on_ret()
+                && let Some(cand) = m.selected()
+                && cand.value.ends_with('/')
+                && m.value() != cand.value
+            {
+                let next = cand.value.clone();
+                m.set_value(&next);
+                refresh_minibuffer_completions(ed);
+                return;
+            }
+            let mini = ed.minibuffer.take().unwrap();
+            let literal = mini.value();
+            let val = if mini.mode.accepts_match_on_ret() {
+                if mini.mode == MinibufferMode::KillBuffer && literal.is_empty() {
+                    literal
+                } else {
+                    mini.selected()
+                        .map(|c| c.value.clone())
+                        .unwrap_or(literal)
+                }
+            } else {
+                literal
+            };
+            ed.history.push(mini.mode, val.clone());
+            ed.save_history();
+            submit_minibuffer(ed, mini.mode, &val, mini.extra);
+            return;
+        }
+        // `C-j` (`icomplete-fido-exit`): always submit exact literal input.
+        k if k == KeyStroke::ctrl('j') => {
+            let mini = ed.minibuffer.take().unwrap();
+            let val = mini.value();
+            ed.history.push(mini.mode, val.clone());
+            ed.save_history();
+            submit_minibuffer(ed, mini.mode, &val, mini.extra);
+            return;
+        }
+        k if k == KeyStroke::ctrl('s') => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.rotate_next();
+            }
+            return;
+        }
+        k if k == KeyStroke::ctrl('r') => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.rotate_prev();
+            }
+            return;
+        }
+        k if k.code == Key::Tab => {
+            complete_minibuffer(ed);
+            return;
+        }
+        k if k.code == Key::Backspace && !k.meta && !k.ctrl => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                if m.should_backspace_updir() && m.backward_updir() {
+                    dirty = true;
+                } else {
+                    m.delete_backward();
+                    dirty = true;
+                }
+            }
+        }
+        k if k.code == Key::Delete || k == KeyStroke::ctrl('d') => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.delete_forward();
+                dirty = true;
+            }
+        }
+        k if k == KeyStroke::ctrl('a') || k.code == Key::Home => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.beginning_of_line();
+            }
+        }
+        k if k == KeyStroke::ctrl('e') || k.code == Key::End => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.end_of_line();
+            }
+        }
+        k if k == KeyStroke::ctrl('b') || k.code == Key::Left => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                if m.point == 0 {
+                    m.rotate_prev();
+                } else {
+                    m.backward_char();
+                }
+            }
+        }
+        k if k == KeyStroke::ctrl('f') || k.code == Key::Right => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                if m.point == m.input.len() {
+                    m.rotate_next();
+                } else {
+                    m.forward_char();
+                }
+            }
+        }
+        k if k == KeyStroke::ctrl('k') => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.kill_to_end();
+                dirty = true;
+            }
+        }
+        k if k == KeyStroke::new(false, true, false, Key::Backspace) => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                if m.mode.is_path_mode() && m.backward_updir() {
+                    dirty = true;
+                } else {
+                    m.backward_kill_word();
+                    dirty = true;
+                }
+            }
+        }
+        k if k == KeyStroke::ctrl('y') => {
+            if let Some(y) = ed.kill_ring.yank().map(str::to_string)
+                && let Some(m) = ed.minibuffer.as_mut()
+            {
+                m.insert_str(&y.replace('\n', " "));
+                dirty = true;
+            }
+        }
+        k if k == KeyStroke::meta('p') || k.code == Key::Up => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.history_prev(&ed.history);
+                dirty = true;
+            }
+        }
+        k if k == KeyStroke::meta('n') || k.code == Key::Down => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.history_next(&ed.history);
+                dirty = true;
+            }
+        }
+        k if !k.ctrl && !k.meta => {
+            if let Key::Char(c) = k.code
+                && let Some(m) = ed.minibuffer.as_mut()
+            {
+                m.insert_str(&c.to_string());
+                dirty = true;
+            }
+        }
+        _ => {}
+    }
+
+    if dirty {
+        refresh_minibuffer_completions(ed);
+    }
+}
+
+fn complete_minibuffer(ed: &mut Editor) {
+    let selected_val = ed
+        .minibuffer
+        .as_ref()
+        .and_then(|m| m.selected())
+        .map(|c| c.value.clone());
+    if let Some(val) = selected_val
+        && let Some(m) = ed.minibuffer.as_mut()
+    {
+        m.set_value(&val);
+        refresh_minibuffer_completions(ed);
+    }
+}
+
+fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Option<String>) {
+    match mode {
+        MinibufferMode::FindFile => {
+            if val.is_empty() {
+                return;
+            }
+            let path = minibuffer::resolve_against(&ed.active_buffer_dir(), val);
+            if let Err(e) = ed.open_file(&path) {
+                ed.message(e);
+            }
+        }
+        MinibufferMode::WriteFile => {
+            if val.is_empty() {
+                return;
+            }
+            let path = minibuffer::resolve_against(&ed.active_buffer_dir(), val);
+            if ed.whitespace_mode {
+                ed.active_buffer_mut().delete_trailing_whitespace();
+            }
+            match ed.active_buffer_mut().save_to(&path) {
+                Ok(bytes) => {
+                    let cur_id = ed.active_buffer_id();
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        let current_name = ed.active_buffer().name.clone();
+                        if current_name != name {
+                            let new_name = ed.unique_buffer_name_excluding(name, Some(cur_id));
+                            ed.active_buffer_mut().name = new_name;
+                        }
+                    }
+                    ed.message(format!("Wrote {} ({bytes} bytes)", path.display()));
+                }
+                Err(e) => ed.message(format!("Write failed: {e}")),
+            }
+        }
+        MinibufferMode::InsertFile => {
+            if ed.active_buffer().read_only {
+                ed.message("Buffer is read-only");
+                return;
+            }
+            let path = minibuffer::resolve_against(&ed.active_buffer_dir(), val);
+            match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    ed.active_buffer_mut().undo.break_undo_chain();
+                    ed.active_buffer_mut().undo.push_boundary();
+                    ed.active_buffer_mut().insert_at_point(&content, false);
+                    ed.active_buffer_mut().deactivate_mark();
+                    ed.ensure_active_visible();
+                }
+                Err(e) => ed.message(format!("Cannot read {}: {e}", path.display())),
+            }
+        }
+        MinibufferMode::SwitchBuffer => {
+            if val.is_empty() {
+                return;
+            }
+            if let Some(existing) = ed.buffers.iter().find(|b| b.name == val) {
+                let id = existing.id;
+                ed.switch_active_window_to_buffer(id);
+            } else {
+                let id = ed.alloc_buffer_id();
+                ed.buffers.push(Buffer::new(id, val));
+                ed.switch_active_window_to_buffer(id);
+            }
+        }
+        MinibufferMode::KillBuffer => {
+            let target_name = if val.is_empty() {
+                ed.active_buffer().name.clone()
+            } else {
+                val.to_string()
+            };
+            kill_buffer_by_name(ed, &target_name);
+        }
+        MinibufferMode::ExecuteExtended => {
+            let trimmed = val.trim();
+            if let Some(spec) = keymap::command_by_name(trimmed) {
+                ed.execute_command(spec.id, None);
+            } else {
+                ed.message(format!("[No match: {trimmed}]"));
+            }
+        }
+        MinibufferMode::GotoLine => {
+            if let Ok(n) = val.trim().parse::<usize>() {
+                goto_line(ed, n.max(1));
+                ed.ensure_active_visible();
+            } else {
+                ed.message("Invalid line number");
+            }
+        }
+        MinibufferMode::DescribeCommand => {
+            if let Some(spec) = keymap::command_by_name(val.trim()) {
+                let text = format!("{}\n\n{}\n", spec.name, spec.doc);
+                ed.show_special_buffer("*Help*", ModeId::Help, &text);
+            } else {
+                ed.message(format!("Unknown command: {val}"));
+            }
+        }
+        MinibufferMode::SelectTheme => {
+            let name = val.trim();
+            if let Some(theme) = crate::theme::theme_by_name(name) {
+                ed.theme = theme;
+                ed.theme_name = name.to_string();
+                ed.message(format!("Loaded theme {name}"));
+            } else {
+                ed.message(format!("Unknown theme: {name}"));
+            }
+        }
+        MinibufferMode::YesNoQuit => {
+            if matches!(val.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                ed.quit = true;
+            } else {
+                ed.message("Cancelled");
+            }
+        }
+        MinibufferMode::YesNoKillBuffer => {
+            if matches!(val.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                && let Some(name) = extra
+            {
+                force_kill_buffer(ed, &name);
+            } else {
+                ed.message("Cancelled");
+            }
+        }
+        MinibufferMode::QueryReplaceSearch => {
+            if val.is_empty() {
+                return;
+            }
+            let is_re = extra.as_deref() == Some("regex");
+            let mut mb = crate::minibuffer::Minibuffer::new(
+                MinibufferMode::QueryReplaceWith,
+                format!("Query replace {val} with: "),
+                "",
+            );
+            mb.extra = Some(if is_re {
+                format!("R\0{val}")
+            } else {
+                format!("L\0{val}")
+            });
+            ed.minibuffer = Some(mb);
+            refresh_minibuffer_completions(ed);
+        }
+        MinibufferMode::QueryReplaceWith => {
+            let Some(meta) = extra else { return };
+            let (is_re, pat) = if let Some(rest) = meta.strip_prefix("R\0") {
+                (true, rest.to_string())
+            } else if let Some(rest) = meta.strip_prefix("L\0") {
+                (false, rest.to_string())
+            } else {
+                (false, meta)
+            };
+            let pt = ed.active_buffer().point;
+            ed.query_replace = Some(QueryReplaceState::new(is_re, pat, val.to_string()));
+            advance_qr(ed, pt);
+        }
+        MinibufferMode::DiredDir => {
+            let target = if val.is_empty() { "." } else { val };
+            let path = minibuffer::resolve_against(&ed.active_buffer_dir(), target);
+            if let Err(e) = ed.open_directory(&path) {
+                ed.message(e);
+            }
+        }
+        MinibufferMode::DiredCreateDir => {
+            if val.is_empty() {
+                return;
+            }
+            let target = minibuffer::resolve_against(&ed.active_buffer_dir(), val);
+            match std::fs::create_dir_all(&target) {
+                Ok(()) => {
+                    dired_refresh_buffer(ed);
+                    ed.message(format!("Created directory {}", target.display()));
+                }
+                Err(e) => ed.message(format!("mkdir failed: {e}")),
+            }
+        }
+        MinibufferMode::DiredRename => {
+            if val.is_empty() {
+                return;
+            }
+            dired_do_rename_or_copy(ed, val, false);
+        }
+        MinibufferMode::DiredCopy => {
+            if val.is_empty() {
+                return;
+            }
+            dired_do_rename_or_copy(ed, val, true);
+        }
+        MinibufferMode::DiredChmod => {
+            let trimmed = val.trim();
+            let Ok(mode) = u32::from_str_radix(trimmed, 8) else {
+                ed.message(format!("Invalid octal mode: {trimmed}"));
+                return;
+            };
+            let Some(dir) = ed.active_buffer().dired.as_ref().map(|d| d.dir.clone()) else {
+                return;
+            };
+            let targets = dired_target_entries(ed, false);
+            let mut count = 0usize;
+            for (name, _) in targets {
+                let p = dir.join(&name);
+                if let Err(e) = crate::dired::set_permissions_mode(&p, mode) {
+                    ed.message(format!("chmod {name} failed: {e}"));
+                    return;
+                }
+                count += 1;
+            }
+            dired_refresh_buffer(ed);
+            ed.message(format!("chmod {trimmed} applied to {count} item(s)"));
+        }
+        MinibufferMode::DiredDeleteConfirm => {
+            if !matches!(val.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                ed.message("Cancelled");
+                return;
+            }
+            let flagged_only = extra.as_deref() == Some("flagged");
+            let Some(dir) = ed.active_buffer().dired.as_ref().map(|d| d.dir.clone()) else {
+                return;
+            };
+            let targets = dired_target_entries(ed, flagged_only);
+            let mut deleted = 0usize;
+            for (name, is_dir) in targets {
+                let p = dir.join(&name);
+                if let Err(e) = crate::dired::remove_entry(&p, is_dir) {
+                    ed.message(format!("Delete {name} failed: {e}"));
+                    dired_refresh_buffer(ed);
+                    return;
+                }
+                deleted += 1;
+            }
+            dired_refresh_buffer(ed);
+            ed.message(format!("Deleted {deleted} item(s)"));
+        }
+        MinibufferMode::CompileCommand => {
+            let cmd = val.trim();
+            if cmd.is_empty() {
+                return;
+            }
+            let dir = ed.active_buffer_dir();
+            start_compilation(ed, cmd, &dir);
+        }
+    }
+}
+
+fn kill_buffer_by_name(ed: &mut Editor, name: &str) {
+    let Some(buf) = ed.buffers.iter().find(|b| b.name == name) else {
+        ed.message(format!("No buffer named {name}"));
+        return;
+    };
+    if buf.modified {
+        let mut mb = crate::minibuffer::Minibuffer::new(
+            MinibufferMode::YesNoKillBuffer,
+            format!("Buffer {name} modified; kill anyway? (yes/no) "),
+            "",
+        );
+        mb.extra = Some(name.to_string());
+        ed.minibuffer = Some(mb);
+        refresh_minibuffer_completions(ed);
+        return;
+    }
+    force_kill_buffer(ed, name);
+}
+
+fn force_kill_buffer(ed: &mut Editor, name: &str) {
+    let Some(idx) = ed.buffers.iter().position(|b| b.name == name) else {
+        return;
+    };
+    let dead_id: BufferId = ed.buffers[idx].id;
+    let active_was_dead = ed.active_buffer_id() == dead_id;
+    ed.buffers.remove(idx);
+    if ed.buffers.is_empty() {
+        let id = ed.alloc_buffer_id();
+        ed.buffers.push(Buffer::new(id, "*scratch*"));
+    }
+    let fallback_id = ed.buffers[0].id;
+    let mut leaves = Vec::new();
+    ed.windows.collect_leaves_mut(&mut leaves);
+    for w in leaves {
+        if w.buffer_id == dead_id {
+            w.buffer_id = fallback_id;
+            w.point = 0;
+            w.top_byte = 0;
+        }
+    }
+    if active_was_dead {
+        ed.restore_active_point_from_window();
+    }
+    ed.forget_recent_buffer(dead_id);
+    ed.note_active_buffer();
+    ed.ensure_active_visible();
+}
+
+fn buffer_name_at_line(ed: &mut Editor, line_idx: usize) -> Option<String> {
+    let line = ed.active_buffer_mut().text.line_text(line_idx);
+    let rest = line.get(5..)?;
+    ed.buffers
+        .iter()
+        .filter(|b| {
+            rest.starts_with(&b.name)
+                && rest.as_bytes().get(b.name.len()) == Some(&b' ')
+        })
+        .max_by_key(|b| b.name.len())
+        .map(|b| b.name.clone())
+}
+
+pub fn handle_buffer_list_key(ed: &mut Editor, key: KeyStroke) {
+    match key.code {
+        Key::Char('q') => {
+            if let Some(id) = ed
+                .buffers
+                .iter()
+                .find(|b| b.major_mode != ModeId::BufferList)
+                .map(|b| b.id)
+            {
+                ed.switch_active_window_to_buffer(id);
+            }
+        }
+        Key::Enter => {
+            let line_idx = {
+                let buf = ed.active_buffer_mut();
+                buf.text.byte_to_line(buf.point)
+            };
+            if line_idx >= 2
+                && let Some(name) = buffer_name_at_line(ed, line_idx)
+                && let Some(id) = ed.buffers.iter().find(|b| b.name == name).map(|b| b.id)
+            {
+                ed.switch_active_window_to_buffer(id);
+            }
+        }
+        Key::Char('k') => {
+            let line_idx = {
+                let buf = ed.active_buffer_mut();
+                buf.text.byte_to_line(buf.point)
+            };
+            if line_idx >= 2
+                && let Some(owned) = buffer_name_at_line(ed, line_idx)
+            {
+                kill_buffer_by_name(ed, &owned);
+                execute(ed, CommandId::ListBuffers, None);
+            }
+        }
+        _ => {}
+    }
+}
+
+// --- Dired & WDired ---
+
+fn move_to_dired_filename(buf: &mut Buffer, line: usize) {
+    let max_line = buf.text.line_count().saturating_sub(1);
+    let clamped = line.min(max_line);
+    let (s, e) = buf.text.line_range(clamped);
+    if clamped >= crate::dired::HEADER_LINES {
+        let line_text = buf.text.slice_to_string(s, e);
+        let col = crate::dired::entry_name_col(&line_text).unwrap_or(crate::dired::NAME_COL);
+        buf.point = (s + col).min(e);
+    } else {
+        buf.point = s;
+    }
+}
+
+fn snap_dired_point_to_filename(ed: &mut Editor) {
+    let line = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line(buf.point)
+    };
+    move_to_dired_filename(ed.active_buffer_mut(), line);
+    if let Some(w) = ed.windows.find_mut(ed.active_window) {
+        w.goal_col = None;
+    }
+}
+
+pub fn dired_refresh_buffer(ed: &mut Editor) {
+    let id = ed.active_buffer_id();
+    refresh_dired_buffer(ed, id, false);
+}
+
+/// Refresh one dired buffer, preserving the entry name under point and
+/// placing point at the filename column. When `only_if_changed` is true the
+/// buffer is left untouched if directory contents and metadata are unchanged.
+fn refresh_dired_buffer(ed: &mut Editor, id: BufferId, only_if_changed: bool) -> bool {
+    let Some(idx) = ed.buffers.iter().position(|b| b.id == id) else {
+        return false;
+    };
+    if ed.buffers[idx].dired.is_none() {
+        return false;
+    }
+
+    let cur_line = {
+        let buf = &mut ed.buffers[idx];
+        buf.text.byte_to_line(buf.point)
+    };
+    let cur_name = ed.buffers[idx]
+        .dired
+        .as_ref()
+        .and_then(|d| d.entry_at_line(cur_line))
+        .map(|e| e.name.clone());
+
+    let result = {
+        let state = ed.buffers[idx].dired.as_mut().unwrap();
+        if only_if_changed {
+            state.refresh_if_changed()
+        } else {
+            state.refresh().map(|()| true)
+        }
+    };
+    let changed = match result {
+        Ok(changed) => changed,
+        Err(e) => {
+            if !only_if_changed {
+                ed.message(format!("Refresh failed: {e}"));
+            }
+            return false;
+        }
+    };
+    if !changed {
+        return false;
+    }
+
+    let state = ed.buffers[idx].dired.as_ref().unwrap();
+    let text = state.render_text();
+    let new_line = cur_name
+        .and_then(|n| state.entries.iter().position(|e| e.name == n))
+        .map(|i| crate::dired::HEADER_LINES + i)
+        .unwrap_or_else(|| cur_line.max(crate::dired::HEADER_LINES));
+
+    let buf = &mut ed.buffers[idx];
+    buf.read_only = false;
+    buf.set_content(&text);
+    buf.read_only = true;
+    buf.major_mode = ModeId::Dired;
+    let max_line = buf.text.line_count().saturating_sub(1);
+    let clamped = new_line.min(max_line);
+    move_to_dired_filename(buf, clamped);
+
+    if id == ed.active_buffer_id() {
+        ed.ensure_active_visible();
+    }
+    true
+}
+
+pub fn dired_auto_revert(ed: &mut Editor) -> bool {
+    let ids: Vec<BufferId> = ed
+        .buffers
+        .iter()
+        .filter(|b| b.major_mode == ModeId::Dired && b.dired.is_some())
+        .map(|b| b.id)
+        .collect();
+    let mut changed = false;
+    for id in ids {
+        if refresh_dired_buffer(ed, id, true) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn dired_current_entry(ed: &mut Editor) -> Option<(String, bool, std::path::PathBuf)> {
+    let line = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line(buf.point)
+    };
+    let dired = ed.active_buffer().dired.as_ref()?;
+    let entry = dired.entry_at_line(line)?;
+    Some((entry.name.clone(), entry.is_dir, dired.dir.join(&entry.name)))
+}
+
+fn dired_target_entries(ed: &mut Editor, flagged_only: bool) -> Vec<(String, bool)> {
+    let line = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line(buf.point)
+    };
+    let Some(dired) = ed.active_buffer().dired.as_ref() else {
+        return Vec::new();
+    };
+    if flagged_only {
+        return dired
+            .entries
+            .iter()
+            .filter(|e| {
+                e.mark == crate::dired::EntryMark::Deleted
+                    && !crate::dired::is_dot_entry(&e.name)
+            })
+            .map(|e| (e.name.clone(), e.is_dir))
+            .collect();
+    }
+    let marked: Vec<(String, bool)> = dired
+        .entries
+        .iter()
+        .filter(|e| {
+            e.mark == crate::dired::EntryMark::Marked
+                && !crate::dired::is_dot_entry(&e.name)
+        })
+        .map(|e| (e.name.clone(), e.is_dir))
+        .collect();
+    if !marked.is_empty() {
+        return marked;
+    }
+    if let Some(e) = dired.entry_at_line(line)
+        && !crate::dired::is_dot_entry(&e.name)
+    {
+        vec![(e.name.clone(), e.is_dir)]
+    } else {
+        Vec::new()
+    }
+}
+
+fn dired_set_mark_and_move(ed: &mut Editor, mark: crate::dired::EntryMark, delta: isize) {
+    let line = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line(buf.point)
+    };
+    let target_line = if delta < 0 {
+        line.saturating_sub(1)
+    } else {
+        line
+    };
+    let target_is_dot = ed
+        .active_buffer()
+        .dired
+        .as_ref()
+        .and_then(|d| d.entry_at_line(target_line))
+        .is_some_and(|e| crate::dired::is_dot_entry(&e.name));
+    if target_is_dot && mark != crate::dired::EntryMark::None {
+        ed.message("Cannot mark . or ..");
+        return;
+    }
+    let updated_text = {
+        let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+            return;
+        };
+        if let Some(entry) = dired.entry_at_line_mut(target_line) {
+            entry.mark = mark;
+            Some(dired.render_text())
+        } else {
+            None
+        }
+    };
+    if let Some(text) = updated_text {
+        let buf = ed.active_buffer_mut();
+        buf.read_only = false;
+        buf.set_content(&text);
+        buf.read_only = true;
+        let max_line = buf.text.line_count().saturating_sub(1);
+        let next_line = (line as isize + delta)
+            .clamp(crate::dired::HEADER_LINES as isize, max_line as isize) as usize;
+        move_to_dired_filename(buf, next_line);
+        ed.ensure_active_visible();
+    }
+}
+
+/// Directory of the next dired window (cyclically after the active window),
+/// used as the default copy/rename target when dired-dwim-target is enabled.
+fn dired_dwim_target_dir(ed: &Editor) -> Option<PathBuf> {
+    if !ed.dired_dwim_target {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    ed.windows.collect_leaves(&mut leaves);
+    if leaves.len() <= 1 {
+        return None;
+    }
+    let active_idx = leaves.iter().position(|w| w.id == ed.active_window)?;
+    for step in 1..leaves.len() {
+        let w = leaves[(active_idx + step) % leaves.len()];
+        if let Some(buf) = ed.buffers.iter().find(|b| b.id == w.buffer_id)
+            && let Some(dired) = buf.dired.as_ref()
+        {
+            return Some(dired.dir.clone());
+        }
+    }
+    None
+}
+
+fn dired_dwim_initial_input(ed: &Editor) -> String {
+    dired_dwim_target_dir(ed)
+        .map(|dir| dir_with_slash(&dir))
+        .unwrap_or_default()
+}
+
+fn dired_do_rename_or_copy(ed: &mut Editor, target_input: &str, is_copy: bool) {
+    let Some(dir) = ed.active_buffer().dired.as_ref().map(|d| d.dir.clone()) else {
+        return;
+    };
+    let targets = dired_target_entries(ed, false);
+    if targets.is_empty() {
+        ed.message("No file on this line");
+        return;
+    }
+    let expanded = minibuffer::expand_tilde(target_input);
+    let dst_base = if Path::new(&expanded).is_absolute() {
+        std::path::PathBuf::from(&expanded)
+    } else {
+        dir.join(&expanded)
+    };
+
+    let mut done = 0usize;
+    for (name, _) in &targets {
+        let src = dir.join(name);
+        let dst = if dst_base.is_dir() || targets.len() > 1 {
+            dst_base.join(name)
+        } else {
+            dst_base.clone()
+        };
+        if dst != src && dst.exists() {
+            ed.message(format!(
+                "{} {name} failed: target {} already exists",
+                if is_copy { "Copy" } else { "Rename" },
+                dst.display()
+            ));
+            return;
+        }
+        let res = if is_copy {
+            crate::dired::copy_recursive(&src, &dst)
+        } else {
+            std::fs::rename(&src, &dst)
+        };
+        if let Err(e) = res {
+            ed.message(format!(
+                "{} {name} failed: {e}",
+                if is_copy { "Copy" } else { "Rename" }
+            ));
+            dired_refresh_buffer(ed);
+            return;
+        }
+        done += 1;
+    }
+    dired_refresh_buffer(ed);
+    ed.message(format!(
+        "{} {done} item(s)",
+        if is_copy { "Copied" } else { "Renamed" }
+    ));
+}
+
+pub fn handle_dired_key(ed: &mut Editor, key: KeyStroke) -> bool {
+    if key.ctrl || key.meta {
+        return false;
+    }
+    match key.code {
+        Key::Char('n') | Key::Char(' ') => {
+            move_vertical(ed, 1);
+            snap_dired_point_to_filename(ed);
+            ed.ensure_active_visible();
+            true
+        }
+        Key::Char('p') => {
+            move_vertical(ed, -1);
+            snap_dired_point_to_filename(ed);
+            ed.ensure_active_visible();
+            true
+        }
+        Key::Char('^') => {
+            if let Some(parent) = ed
+                .active_buffer()
+                .dired
+                .as_ref()
+                .and_then(|d| d.dir.parent())
+                .map(|p| p.to_path_buf())
+            {
+                if let Err(e) = ed.open_directory(&parent) {
+                    ed.message(e);
+                }
+            }
+            true
+        }
+        Key::Enter | Key::Char('f') | Key::Char('e') => {
+            if let Some((_, is_dir, path)) = dired_current_entry(ed) {
+                let res = if is_dir {
+                    ed.open_directory(&path)
+                } else {
+                    ed.open_file(&path)
+                };
+                if let Err(e) = res {
+                    ed.message(e);
+                }
+            }
+            true
+        }
+        Key::Char('o') => {
+            if let Some((_, is_dir, path)) = dired_current_entry(ed) {
+                let mut ids = Vec::new();
+                ed.windows.collect_ids(&mut ids);
+                if ids.len() == 1 {
+                    execute(ed, CommandId::SplitWindowRight, None);
+                }
+                execute(ed, CommandId::OtherWindow, None);
+                let res = if is_dir {
+                    ed.open_directory(&path)
+                } else {
+                    ed.open_file(&path)
+                };
+                if let Err(e) = res {
+                    ed.message(e);
+                }
+            }
+            true
+        }
+        Key::Char('v') => {
+            if let Some((_, is_dir, path)) = dired_current_entry(ed) {
+                let res = if is_dir {
+                    ed.open_directory(&path)
+                } else {
+                    ed.open_file(&path)
+                };
+                if let Err(e) = res {
+                    ed.message(e);
+                }
+            }
+            true
+        }
+        Key::Char('m') => {
+            dired_set_mark_and_move(ed, crate::dired::EntryMark::Marked, 1);
+            true
+        }
+        Key::Char('u') => {
+            dired_set_mark_and_move(ed, crate::dired::EntryMark::None, 1);
+            true
+        }
+        Key::Backspace => {
+            dired_set_mark_and_move(ed, crate::dired::EntryMark::None, -1);
+            true
+        }
+        Key::Char('d') => {
+            dired_set_mark_and_move(ed, crate::dired::EntryMark::Deleted, 1);
+            true
+        }
+        Key::Char('U') => {
+            let text = {
+                let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+                    return true;
+                };
+                for e in &mut dired.entries {
+                    e.mark = crate::dired::EntryMark::None;
+                }
+                dired.render_text()
+            };
+            let pt = ed.active_buffer().point;
+            let buf = ed.active_buffer_mut();
+            buf.read_only = false;
+            buf.set_content(&text);
+            buf.read_only = true;
+            buf.point = pt.min(buf.text.len());
+            ed.message("All marks removed");
+            true
+        }
+        Key::Char('t') => {
+            let text = {
+                let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+                    return true;
+                };
+                for e in &mut dired.entries {
+                    e.mark = match e.mark {
+                        crate::dired::EntryMark::Marked => crate::dired::EntryMark::None,
+                        crate::dired::EntryMark::None => crate::dired::EntryMark::Marked,
+                        crate::dired::EntryMark::Deleted => crate::dired::EntryMark::Deleted,
+                    };
+                }
+                dired.render_text()
+            };
+            let pt = ed.active_buffer().point;
+            let buf = ed.active_buffer_mut();
+            buf.read_only = false;
+            buf.set_content(&text);
+            buf.read_only = true;
+            buf.point = pt.min(buf.text.len());
+            true
+        }
+        Key::Char('x') => {
+            let targets = dired_target_entries(ed, true);
+            if targets.is_empty() {
+                ed.message("No files flagged for deletion");
+            } else {
+                let mut mb = crate::minibuffer::Minibuffer::new(
+                    MinibufferMode::DiredDeleteConfirm,
+                    format!("Delete {} flagged item(s)? (yes/no) ", targets.len()),
+                    "",
+                );
+                mb.extra = Some("flagged".to_string());
+                ed.minibuffer = Some(mb);
+                refresh_minibuffer_completions(ed);
+            }
+            true
+        }
+        Key::Char('D') => {
+            let targets = dired_target_entries(ed, false);
+            if targets.is_empty() {
+                ed.message("No file on this line");
+            } else {
+                let mut mb = crate::minibuffer::Minibuffer::new(
+                    MinibufferMode::DiredDeleteConfirm,
+                    format!("Delete {} item(s)? (yes/no) ", targets.len()),
+                    "",
+                );
+                mb.extra = Some("marked".to_string());
+                ed.minibuffer = Some(mb);
+                refresh_minibuffer_completions(ed);
+            }
+            true
+        }
+        Key::Char('R') => {
+            let targets = dired_target_entries(ed, false);
+            if targets.is_empty() {
+                ed.message("No file on this line");
+            } else {
+                let prompt = if targets.len() == 1 {
+                    format!("Rename {} to: ", targets[0].0)
+                } else {
+                    format!("Rename {} marked items to dir: ", targets.len())
+                };
+                let initial = dired_dwim_initial_input(ed);
+                ed.open_minibuffer(MinibufferMode::DiredRename, prompt, &initial);
+            }
+            true
+        }
+        Key::Char('C') => {
+            let targets = dired_target_entries(ed, false);
+            if targets.is_empty() {
+                ed.message("No file on this line");
+            } else {
+                let prompt = if targets.len() == 1 {
+                    format!("Copy {} to: ", targets[0].0)
+                } else {
+                    format!("Copy {} marked items to dir: ", targets.len())
+                };
+                let initial = dired_dwim_initial_input(ed);
+                ed.open_minibuffer(MinibufferMode::DiredCopy, prompt, &initial);
+            }
+            true
+        }
+        Key::Char('+') => {
+            ed.open_minibuffer(MinibufferMode::DiredCreateDir, "Create directory: ", "");
+            true
+        }
+        Key::Char('M') => {
+            let targets = dired_target_entries(ed, false);
+            if targets.is_empty() {
+                ed.message("No file on this line");
+            } else {
+                ed.open_minibuffer(MinibufferMode::DiredChmod, "Change mode (octal): ", "");
+            }
+            true
+        }
+        Key::Char('s') => {
+            let label = {
+                let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+                    return true;
+                };
+                dired.sort_by = dired.sort_by.next();
+                dired.sort_by.label()
+            };
+            dired_refresh_buffer(ed);
+            ed.message(format!("Sorted by {label}"));
+            true
+        }
+        Key::Char('.') => {
+            let showing = {
+                let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+                    return true;
+                };
+                dired.show_dotfiles = !dired.show_dotfiles;
+                dired.show_dotfiles
+            };
+            dired_refresh_buffer(ed);
+            ed.message(if showing {
+                "Showing dotfiles"
+            } else {
+                "Hiding dotfiles"
+            });
+            true
+        }
+        Key::Char('g') => {
+            dired_refresh_buffer(ed);
+            ed.message("Refreshed");
+            true
+        }
+        Key::Char('w') => {
+            let targets = dired_target_entries(ed, false);
+            if !targets.is_empty() {
+                let names: Vec<String> = targets.into_iter().map(|(n, _)| n).collect();
+                let joined = names.join(" ");
+                ed.push_kill(joined.clone(), false, false);
+                ed.message(joined);
+            }
+            true
+        }
+        Key::Char('q') => {
+            if let Some(id) = ed
+                .buffers
+                .iter()
+                .find(|b| b.major_mode != ModeId::Dired && b.major_mode != ModeId::Wdired)
+                .map(|b| b.id)
+            {
+                ed.switch_active_window_to_buffer(id);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn enter_wdired(ed: &mut Editor) {
+    let orig_text = ed.active_buffer().text.to_string();
+    let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+        ed.message("Not in a dired buffer");
+        return;
+    };
+    if dired.wdired.is_some() {
+        ed.message("Already in wdired mode");
+        return;
+    }
+    dired.wdired = Some(dired.snapshot_for_wdired(orig_text));
+    let buf = ed.active_buffer_mut();
+    buf.major_mode = ModeId::Wdired;
+    buf.read_only = false;
+    buf.modified = false;
+    ed.message("WDired: edit filenames/perms/symlinks, C-c C-c to commit, C-c C-k to abort");
+}
+
+fn finish_wdired(ed: &mut Editor) {
+    let lines: Vec<String> = ed
+        .active_buffer()
+        .text
+        .to_string()
+        .split('\n')
+        .map(String::from)
+        .collect();
+
+    let (dir, snapshot) = {
+        let Some(dired) = ed.active_buffer().dired.as_ref() else {
+            return;
+        };
+        let Some(wd) = dired.wdired.as_ref() else {
+            return;
+        };
+        (dired.dir.clone(), wd.snapshot.clone())
+    };
+
+    match crate::dired::apply_wdired_changes(&dir, &snapshot, &lines) {
+        Ok(summary) => {
+            if let Some(dired) = ed.active_buffer_mut().dired.as_mut() {
+                dired.wdired = None;
+            }
+            ed.active_buffer_mut().major_mode = ModeId::Dired;
+            dired_refresh_buffer(ed);
+            ed.message(format!(
+                "WDired: {} renamed, {} chmod, {} symlink updated",
+                summary.renamed, summary.chmod_changed, summary.symlinks_changed
+            ));
+        }
+        Err(err) => {
+            ed.message(err);
+        }
+    }
+}
+
+fn abort_wdired(ed: &mut Editor) {
+    let orig = ed
+        .active_buffer_mut()
+        .dired
+        .as_mut()
+        .and_then(|d| d.wdired.take())
+        .map(|w| w.original_buffer_text);
+    if let Some(text) = orig {
+        let buf = ed.active_buffer_mut();
+        buf.major_mode = ModeId::Dired;
+        buf.set_content(&text);
+        buf.read_only = true;
+        ed.message("WDired aborted");
+    }
+}
+
+// --- Compilation Mode ---
+
+pub fn start_compilation(ed: &mut Editor, command: &str, dir: &Path) {
+    if let Some(old) = ed.compilation.as_mut()
+        && let Some(proc) = old.proc.take()
+    {
+        proc.kill();
+    }
+
+    let header = format!(
+        "-*- mode: compilation; default-directory: \"{}\" -*-\nCompilation started: {command}\n\n",
+        dir.display()
+    );
+    let buf_id = ed.get_or_create_special_buffer("*compilation*", ModeId::Compilation, &header);
+    ed.switch_active_window_to_buffer(buf_id);
+
+    let mut state = crate::compile::CompilationState::new(command.to_string(), dir.to_path_buf());
+    match crate::compile::spawn_compilation(command, dir) {
+        Ok(proc) => {
+            state.running = true;
+            state.proc = Some(proc);
+            ed.compilation = Some(state);
+            ed.message(format!("Compiling: {command}"));
+        }
+        Err(e) => {
+            ed.compilation = Some(state);
+            append_compilation_line(ed, &format!("Compilation error: {e}\n"));
+            ed.message(e);
+        }
+    }
+}
+
+pub fn poll_compilation(ed: &mut Editor) -> bool {
+    let mut changed = false;
+    let mut lines = Vec::new();
+    let mut finished: Option<Option<i32>> = None;
+    let mut spawn_err: Option<String> = None;
+
+    if let Some(comp) = ed.compilation.as_mut()
+        && let Some(proc) = comp.proc.as_ref()
+    {
+        while let Ok(msg) = proc.rx.try_recv() {
+            match msg {
+                crate::compile::CompilationMsg::Line(l) => lines.push(l),
+                crate::compile::CompilationMsg::Finished(code) => {
+                    finished = Some(code);
+                    break;
+                }
+                crate::compile::CompilationMsg::SpawnError(e) => {
+                    spawn_err = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+
+    if !lines.is_empty() {
+        let dir = ed
+            .compilation
+            .as_ref()
+            .map(|c| c.dir.clone())
+            .unwrap_or_default();
+        for l in lines {
+            let buf_line = append_compilation_line(ed, &format!("{l}\n"));
+            if let Some(err) = crate::compile::parse_diagnostic_line(&l, buf_line, &dir)
+                && let Some(comp) = ed.compilation.as_mut()
+            {
+                comp.errors.push(err);
+            }
+        }
+        changed = true;
+    }
+
+    if let Some(code) = finished {
+        if let Some(comp) = ed.compilation.as_mut() {
+            comp.running = false;
+            comp.exit_code = code;
+            comp.proc = None;
+        }
+        let status_line = match code {
+            Some(0) => "\nCompilation finished\n".to_string(),
+            Some(c) => format!("\nCompilation exited abnormally with code {c}\n"),
+            None => "\nCompilation terminated by signal\n".to_string(),
+        };
+        append_compilation_line(ed, &status_line);
+        ed.message(status_line.trim().to_string());
+        changed = true;
+    }
+
+    if let Some(err) = spawn_err {
+        if let Some(comp) = ed.compilation.as_mut() {
+            comp.running = false;
+            comp.proc = None;
+        }
+        append_compilation_line(ed, &format!("\nCompilation exited abnormally: {err}\n"));
+        ed.message(format!("Compilation failed: {err}"));
+        changed = true;
+    }
+
+    changed
+}
+
+fn append_compilation_line(ed: &mut Editor, text: &str) -> usize {
+    let Some(buf) = ed.buffers.iter_mut().find(|b| b.name == "*compilation*") else {
+        return 0;
+    };
+    let line_idx = buf.text.line_count().saturating_sub(1);
+    let was_ro = buf.read_only;
+    buf.read_only = false;
+    let end = buf.text.len();
+    buf.text.insert(end, text);
+    buf.clear_syntax_cache();
+    buf.modified = false;
+    buf.read_only = was_ro;
+    line_idx
+}
+
+fn jump_to_compilation_error(ed: &mut Editor, delta: isize) {
+    let target = {
+        let Some(comp) = ed.compilation.as_mut() else {
+            ed.message("No compilation buffer");
+            return;
+        };
+        if comp.errors.is_empty() {
+            ed.message("No errors found");
+            return;
+        }
+        let len = comp.errors.len() as isize;
+        let next_idx = match comp.current_error {
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    (len - 1) as usize
+                }
+            }
+            Some(cur) => ((cur as isize + delta).rem_euclid(len)) as usize,
+        };
+        comp.current_error = Some(next_idx);
+        comp.errors[next_idx].clone()
+    };
+    visit_compilation_error(ed, &target);
+}
+
+fn visit_compilation_error(ed: &mut Editor, err: &crate::compile::CompilationError) {
+    let mut ids = Vec::new();
+    ed.windows.collect_ids(&mut ids);
+    if ids.len() > 1 && ed.active_buffer().major_mode == ModeId::Compilation {
+        execute(ed, CommandId::OtherWindow, None);
+    }
+    if let Err(e) = ed.open_file(&err.file) {
+        ed.message(e);
+        return;
+    }
+    let buf = ed.active_buffer_mut();
+    let max_line = buf.text.line_count().saturating_sub(1);
+    let line = err.line.saturating_sub(1).min(max_line);
+    let col = err.col.saturating_sub(1);
+    buf.point = buf.text.line_col_to_byte(line, col);
+    ed.ensure_active_visible();
+}
+
+pub fn handle_compilation_key(ed: &mut Editor, key: KeyStroke) -> bool {
+    if key.ctrl || key.meta {
+        return false;
+    }
+    match key.code {
+        Key::Enter => {
+            let line = {
+                let buf = ed.active_buffer_mut();
+                buf.text.byte_to_line(buf.point)
+            };
+            let found = ed.compilation.as_ref().and_then(|c| {
+                c.errors
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.buf_line == line)
+                    .map(|(i, e)| (i, e.clone()))
+            });
+            if let Some((idx, err)) = found {
+                if let Some(c) = ed.compilation.as_mut() {
+                    c.current_error = Some(idx);
+                }
+                visit_compilation_error(ed, &err);
+            } else {
+                ed.message("No error on this line");
+            }
+            true
+        }
+        Key::Char('n') => {
+            execute(ed, CommandId::NextError, None);
+            true
+        }
+        Key::Char('p') => {
+            execute(ed, CommandId::PreviousError, None);
+            true
+        }
+        Key::Char('g') => {
+            execute(ed, CommandId::Recompile, None);
+            true
+        }
+        Key::Char('k') => {
+            execute(ed, CommandId::KillCompilation, None);
+            true
+        }
+        Key::Char('q') => {
+            if let Some(id) = ed
+                .buffers
+                .iter()
+                .find(|b| b.major_mode != ModeId::Compilation)
+                .map(|b| b.id)
+            {
+                ed.switch_active_window_to_buffer(id);
+            }
+            true
+        }
+        _ => false,
+    }
+}
