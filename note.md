@@ -1,0 +1,54 @@
+- handle the key on the keyboard exactly, individualy from terminal, show correctly keypress don't depend on terminal, make keymap can passthrough other pressed key to more freedom user experience
+- handle the display not only depend on the current terminal
+- handle the renderer engine not only depend on the current terminal
+- add display line numbers, may be only relative line number(to prevent line numbers width changing when the line increase)
+- fido/ido style completion can use RET to choose in all minibuffer has fido
+- implemented a way to revert(notice and reload) when buffer change
+- make an easy way to change the them, may be a theme.rs file to change color of a element
+- dired move up and down will go to the directory if the mark not in directory
+- dired should show lile `ls -alh` for better readability
+- wdired is a buffer so C-x C-s should working normally
+- implemented M-C-SPC
+- minimal whitespace-mode that show whitespace and tab, delete-trailing-whitespace when save
+- delete-selection-mode, also can press <Backspace>(DEL in emacs) to delete the marked region like modern text editor
+- multiple-cursor like multiple-cursor.el
+- intergrated tree-sitter that maily use for highlighting and indentation(maybe using crates for easy progress)
+- add a way to save the M-x command history, save to a file in .config dir
+- find a smartly way to intergated with system clipboard
+- C-DEL(backspace) like M-DEL
+- C-; to comment
+- C-M-b, C-M-f
+- compilation mode can parse the `grep -rn` output
+- add grep-find command but using rg
+- add the fd mode to bulk find file in current directory through all folders, of course compatible with fido
+- temporary file, lock file should not show in it parent directory, instead it can save on .cache or ~/.local/share/state
+- add dired-dwim-target to easy move, copy
+- dired delete can move to trash if possible
+- the command which need the directory should rely on the current buffer working directory instead of terminal cwd
+- highlight the directory end with / in fido in minibuffer
+- header line in dired should in one line
+- add cursor blinking when not typing
+- add duplicate line command that does not change the vertical cursor position and cursor go to next line
+- add redo using C-?
+- add . to fido path completion (find-file, dired copy/move/dir) to choose the current directory
+- add dired auto revert when directory changes externally
+- remove the nlink number 1 column in dired format
+- dired cursor should go back to filename when moving up/down
+- make the incremental search highlight easy to see
+- delete trailling line combine in delete trailling whitespace mode and enable by default
+- region mark select highligh full line like emacs
+- change color cursor to an specific color instead of based on current char, change gruber theme cursor to its yellow
+- add more pattern to compilation mode error parse
+- make syntax highlighting state cache instead of 200-line warmup
+- make buffer point single authority instead of duplicated window/buffer sync
+- compile prompt should not show fido, keep M-n M-p history
+- add cape and corfu like feature
+- minibuffer C-x b in the way like emacs fido like [previous, ..., current]
+- add color to the compilation, may be has the underline the parsed text that can jump
+- implement ffap(emacs find file at point to open file, url, ...) for C-x C-g
+- move line up down using M-n M-p, keep cursor pos
+- compile highlight only match partern, not entire line
+- add the / to the dired buffer and highlight it
+
+- add more color to compile, n and p in compilation move the cursor to the begin of error instead of jump to it
+- dtrt-indent like feature: detect indentation style (tabs/spaces and width) from buffer contents and use it for indentation
