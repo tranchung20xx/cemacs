@@ -1,0 +1,270 @@
+use crate::buffer::gap::GapBuffer;
+
+const MAX_COALESCE_CHARS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Insert,
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+struct EditOp {
+    kind: EditKind,
+    pos: usize,
+    text: String,
+}
+
+/// A group of forward edits forming one undoable command (or a run of
+/// coalesced self-inserts).
+#[derive(Debug, Clone)]
+struct ChangeGroup {
+    ops: Vec<EditOp>,
+    /// Point to restore when moving in the group's associated direction:
+    /// the pre-edit point while on the undo stack, and the post-edit point
+    /// while on the redo stack.
+    point: usize,
+}
+
+/// Emacs-style grouped undo/redo history.
+///
+/// Edits are collected into change groups separated by `push_boundary`.
+/// `undo` applies a group's edits in reverse and moves the group to the redo
+/// stack; `redo` replays a group's edits forward and moves it back. Starting
+/// a new edit after an undo discards the redo branch. Breaking the undo chain
+/// (e.g. `C-g`) preserves GNU Emacs's behavior where the following `undo`
+/// redoes the last undone group.
+#[derive(Debug, Clone)]
+pub struct UndoLog {
+    undo_stack: Vec<ChangeGroup>,
+    redo_stack: Vec<ChangeGroup>,
+    current: Option<ChangeGroup>,
+    in_undo_chain: bool,
+    /// Set when a non-undo command broke an undo chain. The next `undo`
+    /// then acts as a redo, matching GNU Emacs undo semantics.
+    after_undo_break: bool,
+    coalesce_count: usize,
+    last_insert_end: Option<usize>,
+    /// Disabled during bulk internal operations (e.g. initial file load).
+    enabled: bool,
+}
+
+impl Default for UndoLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UndoLog {
+    pub fn new() -> Self {
+        UndoLog {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            current: None,
+            in_undo_chain: false,
+            after_undo_break: false,
+            coalesce_count: 0,
+            last_insert_end: None,
+            enabled: true,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.current = None;
+        self.in_undo_chain = false;
+        self.after_undo_break = false;
+        self.coalesce_count = 0;
+        self.last_insert_end = None;
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn is_in_undo_chain(&self) -> bool {
+        self.in_undo_chain
+    }
+
+    /// Finalize the open change group into the undo stack.
+    fn finalize_current(&mut self) {
+        if let Some(group) = self.current.take()
+            && !group.ops.is_empty()
+        {
+            self.undo_stack.push(group);
+        }
+    }
+
+    /// Start a fresh edit branch: end any undo chain and discard redo history.
+    fn prepare_for_edit(&mut self) {
+        self.in_undo_chain = false;
+        self.after_undo_break = false;
+        self.redo_stack.clear();
+    }
+
+    /// Break the current undo chain (called on any non-undo command, e.g. `C-g`).
+    pub fn break_undo_chain(&mut self) {
+        if self.in_undo_chain {
+            self.in_undo_chain = false;
+            if !self.redo_stack.is_empty() {
+                self.after_undo_break = true;
+            }
+            self.finalize_current();
+            self.coalesce_count = 0;
+            self.last_insert_end = None;
+        }
+    }
+
+    pub fn push_boundary(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.coalesce_count = 0;
+        self.last_insert_end = None;
+        self.finalize_current();
+    }
+
+    pub fn record_insert(&mut self, pos: usize, text: &str, pre_point: usize, coalesce: bool) {
+        if !self.enabled || text.is_empty() {
+            return;
+        }
+        self.prepare_for_edit();
+
+        if coalesce
+            && text.chars().count() == 1
+            && self.last_insert_end == Some(pos)
+            && self.coalesce_count < MAX_COALESCE_CHARS
+            && let Some(group) = self.current.as_mut()
+            && let Some(last) = group.ops.last_mut()
+            && last.kind == EditKind::Insert
+            && last.pos + last.text.len() == pos
+        {
+            last.text.push_str(text);
+            self.coalesce_count += 1;
+            self.last_insert_end = Some(pos + text.len());
+            // Break coalescing right after whitespace.
+            if text.chars().next().is_some_and(|c| c.is_whitespace()) {
+                self.coalesce_count = MAX_COALESCE_CHARS;
+            }
+            return;
+        }
+
+        if self.current.is_none() {
+            self.current = Some(ChangeGroup {
+                ops: Vec::new(),
+                point: pre_point,
+            });
+        }
+        if let Some(group) = self.current.as_mut() {
+            group.ops.push(EditOp {
+                kind: EditKind::Insert,
+                pos,
+                text: text.to_string(),
+            });
+        }
+        if coalesce && text.chars().count() == 1 {
+            self.coalesce_count = 1;
+            self.last_insert_end = Some(pos + text.len());
+            if text.chars().next().is_some_and(|c| c.is_whitespace()) {
+                self.coalesce_count = MAX_COALESCE_CHARS;
+            }
+        } else {
+            self.coalesce_count = 0;
+            self.last_insert_end = None;
+        }
+    }
+
+    pub fn record_delete(&mut self, pos: usize, text: &str, pre_point: usize) {
+        if !self.enabled || text.is_empty() {
+            return;
+        }
+        self.prepare_for_edit();
+        self.coalesce_count = 0;
+        self.last_insert_end = None;
+        if self.current.is_none() {
+            self.current = Some(ChangeGroup {
+                ops: Vec::new(),
+                point: pre_point,
+            });
+        }
+        if let Some(group) = self.current.as_mut() {
+            group.ops.push(EditOp {
+                kind: EditKind::Delete,
+                pos,
+                text: text.to_string(),
+            });
+        }
+    }
+
+    fn apply_inverse(group: &ChangeGroup, gap: &mut GapBuffer) {
+        for op in group.ops.iter().rev() {
+            match op.kind {
+                EditKind::Insert => {
+                    let pos = op.pos.min(gap.len());
+                    let end = (pos + op.text.len()).min(gap.len());
+                    gap.delete(pos, end);
+                }
+                EditKind::Delete => {
+                    let pos = op.pos.min(gap.len());
+                    gap.insert(pos, &op.text);
+                }
+            }
+        }
+    }
+
+    fn apply_forward(group: &ChangeGroup, gap: &mut GapBuffer) {
+        for op in &group.ops {
+            match op.kind {
+                EditKind::Insert => {
+                    let pos = op.pos.min(gap.len());
+                    gap.insert(pos, &op.text);
+                }
+                EditKind::Delete => {
+                    let pos = op.pos.min(gap.len());
+                    let end = (pos + op.text.len()).min(gap.len());
+                    gap.delete(pos, end);
+                }
+            }
+        }
+    }
+
+    /// Perform one undo step against `gap`, returning the restored point.
+    /// Returns `None` if there is nothing further to undo.
+    pub fn undo(&mut self, gap: &mut GapBuffer, current_point: usize) -> Option<usize> {
+        if !self.in_undo_chain {
+            self.finalize_current();
+            self.coalesce_count = 0;
+            self.last_insert_end = None;
+            if self.after_undo_break && !self.redo_stack.is_empty() {
+                return self.redo(gap, current_point);
+            }
+            self.after_undo_break = false;
+            self.in_undo_chain = true;
+        }
+
+        let Some(mut group) = self.undo_stack.pop() else {
+            return None;
+        };
+        let restore_point = group.point;
+        group.point = current_point;
+        Self::apply_inverse(&group, gap);
+        self.redo_stack.push(group);
+        Some(restore_point.min(gap.len()))
+    }
+
+    /// Perform one redo step against `gap`, returning the restored point.
+    /// Returns `None` if there is nothing to redo.
+    pub fn redo(&mut self, gap: &mut GapBuffer, current_point: usize) -> Option<usize> {
+        self.in_undo_chain = false;
+        self.after_undo_break = false;
+        let Some(mut group) = self.redo_stack.pop() else {
+            return None;
+        };
+        let restore_point = group.point;
+        group.point = current_point;
+        Self::apply_forward(&group, gap);
+        self.undo_stack.push(group);
+        Some(restore_point.min(gap.len()))
+    }
+}
