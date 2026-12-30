@@ -1,0 +1,955 @@
+use unicode_width::UnicodeWidthChar;
+
+use crate::editor::Editor;
+use crate::layout;
+use crate::compile::ErrorKind;
+use crate::modes::{highlight_line, ModeId, Theme, TokenKind};
+use crate::window::{Divider, Window};
+
+/// Terminal-independent color model. Backends translate this into their own
+/// escape sequences or attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    Rgb { r: u8, g: u8, b: u8 },
+    Reset,
+}
+
+impl Color {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self::Rgb { r, g, b }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    /// Visual column width (0 = continuation cell of a wide char, 1 = normal, 2 = wide).
+    pub width: u8,
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+    pub reverse: bool,
+    pub underline: bool,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            width: 1,
+            fg: Color::rgb(0xff, 0xff, 0xff),
+            bg: Color::rgb(0x00, 0x00, 0x00),
+            bold: false,
+            reverse: false,
+            underline: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenBuf {
+    pub width: u16,
+    pub height: u16,
+    cells: Vec<Cell>,
+}
+
+impl ScreenBuf {
+    pub fn new(width: u16, height: u16, fg: Color, bg: Color) -> Self {
+        let count = width as usize * height as usize;
+        Self {
+            width,
+            height,
+            cells: vec![
+                Cell {
+                    ch: ' ',
+                    width: 1,
+                    fg,
+                    bg,
+                    bold: false,
+                    reverse: false,
+                    underline: false,
+                };
+                count
+            ],
+        }
+    }
+
+    pub fn clear(&mut self, fg: Color, bg: Color) {
+        let blank = Cell {
+            ch: ' ',
+            width: 1,
+            fg,
+            bg,
+            bold: false,
+            reverse: false,
+            underline: false,
+        };
+        self.cells.fill(blank);
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: u16, y: u16, cell: Cell) {
+        if x < self.width && y < self.height {
+            let idx = y as usize * self.width as usize + x as usize;
+            self.cells[idx] = cell;
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, x: u16, y: u16) -> &Cell {
+        let idx = y as usize * self.width as usize + x as usize;
+        &self.cells[idx]
+    }
+
+    pub fn put_str(&mut self, x: u16, y: u16, max_w: u16, text: &str, fg: Color, bg: Color, bold: bool) {
+        let mut col = 0u16;
+        for ch in text.chars() {
+            let cw = ch.width().unwrap_or(1) as u16;
+            if cw == 0 {
+                continue;
+            }
+            if col + cw > max_w {
+                break;
+            }
+            self.set(
+                x + col,
+                y,
+                Cell {
+                    ch,
+                    width: cw as u8,
+                    fg,
+                    bg,
+                    bold,
+                    reverse: false,
+                    underline: false,
+                },
+            );
+            if cw == 2 {
+                self.set(
+                    x + col + 1,
+                    y,
+                    Cell {
+                        ch: ' ',
+                        width: 0,
+                        fg,
+                        bg,
+                        bold,
+                        reverse: false,
+                        underline: false,
+                    },
+                );
+            }
+            col += cw;
+        }
+    }
+
+    /// Draw `text` starting `skip_cols` display columns into it, clipping to
+    /// `max_w` columns on screen. Used for horizontally scrolled minibuffers.
+    pub fn put_str_scrolled(
+        &mut self,
+        x: u16,
+        y: u16,
+        max_w: u16,
+        text: &str,
+        fg: Color,
+        bg: Color,
+        bold: bool,
+        skip_cols: usize,
+    ) {
+        let mut col = 0usize;
+        for ch in text.chars() {
+            let cw = ch.width().unwrap_or(1) as usize;
+            if cw == 0 {
+                continue;
+            }
+            if col + cw <= skip_cols {
+                col += cw;
+                continue;
+            }
+            if col < skip_cols {
+                // A wide character straddles the left edge; skip it.
+                col += cw;
+                continue;
+            }
+            let screen_col = col - skip_cols;
+            if screen_col + cw > max_w as usize {
+                break;
+            }
+            self.set(
+                x + screen_col as u16,
+                y,
+                Cell {
+                    ch,
+                    width: cw as u8,
+                    fg,
+                    bg,
+                    bold,
+                    reverse: false,
+                    underline: false,
+                },
+            );
+            if cw == 2 {
+                self.set(
+                    x + screen_col as u16 + 1,
+                    y,
+                    Cell {
+                        ch: ' ',
+                        width: 0,
+                        fg,
+                        bg,
+                        bold,
+                        reverse: false,
+                        underline: false,
+                    },
+                );
+            }
+            col += cw;
+        }
+    }
+}
+
+/// A complete rendered frame. Independent of any terminal; a backend presents
+/// it to the actual display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u16,
+    pub height: u16,
+    pub cells: Vec<Cell>,
+    pub cursor: (u16, u16),
+    pub cursor_visible: bool,
+}
+
+fn draw_cell(
+    buf: &mut ScreenBuf,
+    content_x: u16,
+    content_w: u16,
+    hscroll: u16,
+    col: u16,
+    y: u16,
+    ch: char,
+    width: u8,
+    fg: Color,
+    bg: Color,
+    bold: bool,
+    underline: bool,
+) {
+    if content_w == 0 {
+        return;
+    }
+    let sx = col as i32 - hscroll as i32;
+    if sx < 0 {
+        return;
+    }
+    let sx = sx as u16;
+    if sx >= content_w {
+        return;
+    }
+    if width == 2 && sx + 1 >= content_w {
+        return;
+    }
+    buf.set(
+        content_x + sx,
+        y,
+        Cell {
+            ch,
+            width,
+            fg,
+            bg,
+            bold,
+            reverse: false,
+            underline,
+        },
+    );
+    if width == 2 {
+        buf.set(
+            content_x + sx + 1,
+            y,
+            Cell {
+                ch: ' ',
+                width: 0,
+                fg,
+                bg,
+                bold,
+                reverse: false,
+                underline,
+            },
+        );
+    }
+}
+
+fn write_marker(
+    buf: &mut ScreenBuf,
+    x: u16,
+    y: u16,
+    ch: char,
+    fg: Color,
+    bg: Color,
+) {
+    buf.set(
+        x,
+        y,
+        Cell {
+            ch,
+            width: 1,
+            fg,
+            bg,
+            bold: false,
+            reverse: false,
+            underline: false,
+        },
+    );
+}
+
+pub struct Renderer {
+    buf: ScreenBuf,
+    pub theme: Theme,
+}
+
+impl Renderer {
+    pub fn new(width: u16, height: u16) -> Self {
+        let theme = Theme::gruber_darker();
+        Self {
+            buf: ScreenBuf::new(width, height, theme.fg, theme.bg),
+            theme,
+        }
+    }
+
+    pub fn resize(&mut self, width: u16, height: u16) {
+        if self.buf.width != width || self.buf.height != height {
+            self.buf = ScreenBuf::new(width, height, self.theme.fg, self.theme.bg);
+        }
+    }
+
+    pub fn render(&mut self, editor: &mut Editor) -> Frame {
+        let w = editor.term_width;
+        let h = editor.term_height;
+        self.theme = editor.theme;
+        self.resize(w, h);
+        self.buf.clear(self.theme.fg, self.theme.bg);
+
+        let dividers = editor.layout();
+        let active_win_id = editor.active_window;
+        let mut cursor_pos = (0u16, 0u16);
+
+        // Render each window leaf.
+        let mut win_ids = Vec::new();
+        editor.windows.collect_ids(&mut win_ids);
+        for wid in win_ids {
+            let Some(win) = editor.windows.find(wid).cloned() else {
+                continue;
+            };
+            if win.rect.width == 0 || win.rect.height == 0 {
+                continue;
+            }
+            let is_active = wid == active_win_id;
+            if let Some(pos) = self.render_window(editor, &win, is_active)
+                && is_active
+            {
+                cursor_pos = pos;
+            }
+        }
+
+        // Render vertical split dividers.
+        for div in dividers {
+            self.render_divider(div);
+        }
+
+        // Render echo area / minibuffer on the bottom row.
+        if let Some(mini_cursor) = self.render_bottom_row(editor) {
+            cursor_pos = mini_cursor;
+        }
+
+        // Draw the cursor as an explicitly themed block cell so its color
+        // does not depend on the character/terminal under it.
+        if editor.cursor_visible && cursor_pos.0 < w && cursor_pos.1 < h {
+            let idx = cursor_pos.1 as usize * w as usize + cursor_pos.0 as usize;
+            let width = self.buf.cells[idx].width;
+            let cell = &mut self.buf.cells[idx];
+            cell.fg = self.theme.cursor_fg;
+            cell.bg = self.theme.cursor_bg;
+            cell.bold = false;
+            if width == 2 && cursor_pos.0 + 1 < w {
+                let cont = &mut self.buf.cells[idx + 1];
+                cont.fg = self.theme.cursor_fg;
+                cont.bg = self.theme.cursor_bg;
+            }
+        }
+
+        Frame {
+            width: self.buf.width,
+            height: self.buf.height,
+            cells: self.buf.cells.clone(),
+            cursor: cursor_pos,
+            cursor_visible: editor.cursor_visible,
+        }
+    }
+
+    fn render_divider(&mut self, div: Divider) {
+        for dy in 0..div.height {
+            self.buf.set(
+                div.x,
+                div.y + dy,
+                Cell {
+                    ch: '│',
+                    width: 1,
+                    fg: self.theme.border_fg,
+                    bg: self.theme.bg,
+                    bold: false,
+                    reverse: false,
+                    underline: false,
+                },
+            );
+        }
+    }
+
+    fn render_window(&mut self, editor: &mut Editor, win: &Window, is_active: bool) -> Option<(u16, u16)> {
+        let rect = win.rect;
+        let text_h = rect.text_height();
+        let show_linums = editor.show_line_numbers;
+        let whitespace_mode = editor.whitespace_mode;
+        let truncate = editor.truncate_lines;
+        let theme = self.theme;
+
+        let isearch_matches: Vec<(usize, usize)> = if is_active {
+            editor
+                .isearch
+                .as_ref()
+                .map(|s| s.matches.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let isearch_cur: Option<(usize, usize)> = if is_active {
+            editor.isearch.as_ref().and_then(|s| s.current_match())
+        } else {
+            None
+        };
+        let qr_cur: Option<(usize, usize)> = if is_active {
+            editor.query_replace.as_ref().and_then(|q| q.current)
+        } else {
+            None
+        };
+        let compile_errors: Vec<(usize, ErrorKind, (usize, usize))> = editor
+            .compilation
+            .as_ref()
+            .map(|c| {
+                c.errors
+                    .iter()
+                    .map(|e| (e.buf_line, e.kind, e.span))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let buf = editor.buffers.iter_mut().find(|b| b.id == win.buffer_id)?;
+        let total_lines = buf.text.line_count();
+        let top_line = buf.text.byte_to_line(win.top_byte);
+        let point = if is_active { buf.point } else { win.point }.min(buf.text.len());
+        let pt_line = buf.text.byte_to_line(point);
+        let region = if is_active { buf.active_region() } else { None };
+        let tab_width = buf.tab_width.max(1);
+        let mode = buf.major_mode;
+
+        let gutter_w = layout::line_number_gutter_width(pt_line, text_h, show_linums);
+        let content_x = rect.x + gutter_w;
+        let content_w = rect.width.saturating_sub(gutter_w);
+        let pt_col = {
+            let (ls, le) = buf.text.line_range(pt_line);
+            let line_text = buf.text.slice_to_string(ls, le);
+            layout::point_visual_position(
+                &line_text,
+                point.saturating_sub(ls),
+                content_w,
+                tab_width,
+                truncate,
+            )
+            .1 as usize
+        };
+        let hs: u16 = if truncate {
+            win.hscroll.min(u16::MAX as usize) as u16
+        } else {
+            0
+        };
+
+        let mut cursor_pos = (content_x, rect.y);
+        let mut cursor_set = false;
+        let mut lex_state = buf.syntax_state_at(top_line);
+
+        let mut row = 0usize;
+        let mut line_idx = top_line;
+        while row < text_h && line_idx < total_lines {
+            let (l_start, l_end) = buf.text.line_range(line_idx);
+            let (_, l_end_nl) = buf.text.line_range_with_nl(line_idx);
+            let newline_in_region = l_end_nl > l_end
+                && region.is_some_and(|(rs, re)| rs <= l_end && l_end < re);
+            let line_str = buf.text.slice_to_string(l_start, l_end);
+            let compile_style = if mode == ModeId::Compilation {
+                compile_errors
+                    .iter()
+                    .find(|(buf_line, _, _)| *buf_line == line_idx)
+                    .copied()
+            } else {
+                None
+            };
+            let (spans, next_state) = highlight_line(mode, &line_str, lex_state);
+            lex_state = next_state;
+            let rows = layout::layout_line_rows(&line_str, content_w, tab_width, truncate);
+            let start_row_idx = if line_idx == top_line {
+                let off = win.top_byte.saturating_sub(l_start).min(line_str.len());
+                layout::row_index_for_byte(&rows, off)
+            } else {
+                0
+            };
+
+            let line_base_row = row;
+            if is_active
+                && line_idx == pt_line
+                && point >= l_start
+                && point <= l_end
+                && content_w > 0
+            {
+                let (prow, pcol) = layout::point_visual_position(
+                    &line_str,
+                    point - l_start,
+                    content_w,
+                    tab_width,
+                    truncate,
+                );
+                if prow >= start_row_idx {
+                    let screen_row = line_base_row + (prow - start_row_idx);
+                    if screen_row < text_h {
+                        let display_col = if truncate {
+                            pcol.saturating_sub(hs) as u16
+                        } else {
+                            pcol
+                        };
+                        let cx = content_x + display_col.min(content_w.saturating_sub(1));
+                        cursor_pos = (cx, rect.y + screen_row as u16);
+                        cursor_set = true;
+                    }
+                }
+            }
+
+            for row_idx in start_row_idx..rows.len() {
+                if row >= text_h {
+                    break;
+                }
+                let screen_y = rect.y + row as u16;
+                if show_linums {
+                    if row_idx == 0 {
+                        let distance = line_idx.abs_diff(pt_line);
+                        let label = if distance == 0 { line_idx + 1 } else { distance };
+                        let num = format!("{:>width$} ", label, width = gutter_w as usize - 1);
+                        self.buf.put_str(
+                            rect.x, screen_y, gutter_w, &num, theme.linenum_fg, theme.bg, false,
+                        );
+                    } else {
+                        let blank = " ".repeat(gutter_w as usize);
+                        self.buf.put_str(
+                            rect.x, screen_y, gutter_w, &blank, theme.linenum_fg, theme.bg, false,
+                        );
+                    }
+                }
+
+                if content_w > 0 {
+                    let span = rows[row_idx];
+                    let row_text = &line_str[span.start_byte..span.end_byte];
+                    let mut col: u16 = 0;
+                    let mut span_idx = 0usize;
+                    let mut byte_in_line = span.start_byte;
+                    for ch in row_text.chars() {
+                        let abs_byte = l_start + byte_in_line;
+                        while span_idx < spans.len() && spans[span_idx].end <= byte_in_line {
+                            span_idx += 1;
+                        }
+                        let tok_kind = if span_idx < spans.len()
+                            && spans[span_idx].start <= byte_in_line
+                            && byte_in_line < spans[span_idx].end
+                        {
+                            spans[span_idx].kind
+                        } else {
+                            TokenKind::Default
+                        };
+                        let mut fg = theme.token_fg(tok_kind);
+                        if whitespace_mode && (ch == ' ' || ch == '\t') {
+                            fg = theme.linenum_fg;
+                        }
+                        let mut bg = theme.bg;
+                        let mut bold = matches!(
+                            tok_kind,
+                            TokenKind::Keyword | TokenKind::Heading | TokenKind::Directory
+                        );
+                        let mut underline = false;
+                        if let Some((_, kind, (s, e))) = compile_style
+                            && byte_in_line >= s
+                            && byte_in_line < e
+                        {
+                            fg = match kind {
+                                ErrorKind::Error => theme.error_fg,
+                                ErrorKind::Warning => theme.warning_fg,
+                                ErrorKind::Note => theme.note_fg,
+                            };
+                            underline = true;
+                        }
+                        if let Some((rs, re)) = region
+                            && abs_byte >= rs
+                            && abs_byte < re
+                        {
+                            bg = theme.region_bg;
+                        }
+                        if isearch_matches
+                            .iter()
+                            .any(|&(s, e)| abs_byte >= s && abs_byte < e)
+                        {
+                            fg = theme.isearch_fg;
+                            bg = theme.isearch_bg;
+                            bold = false;
+                        }
+                        if let Some((s, e)) = isearch_cur.or(qr_cur)
+                            && abs_byte >= s
+                            && abs_byte < e
+                        {
+                            fg = theme.isearch_current_fg;
+                            bg = theme.isearch_current_bg;
+                            bold = true;
+                        }
+
+                        let (disp_ch, disp_w, alt_str) = if ch == '\t' {
+                            let next_stop = ((col as usize / tab_width) + 1) * tab_width;
+                            let sw = (next_stop - col as usize).max(1) as u16;
+                            (' ', sw, None)
+                        } else if ch == ' ' && whitespace_mode {
+                            ('·', 1, None)
+                        } else if (ch as u32) < 0x20 {
+                            let caret = char::from_u32((ch as u32) + 0x40).unwrap_or('?');
+                            ('^', 2, Some(caret))
+                        } else if ch == '\x7f' {
+                            ('^', 2, Some('?'))
+                        } else {
+                            (ch, ch.width().unwrap_or(1) as u16, None)
+                        };
+
+                        if ch == '\t' {
+                            for dx in 0..disp_w {
+                                draw_cell(
+                                    &mut self.buf,
+                                    content_x,
+                                    content_w,
+                                    hs,
+                                    col + dx,
+                                    screen_y,
+                                    if whitespace_mode && dx == 0 { '»' } else { ' ' },
+                                    1,
+                                    fg,
+                                    bg,
+                                    false,
+                                    underline,
+                                );
+                            }
+                        } else if let Some(caret) = alt_str {
+                            draw_cell(
+                                &mut self.buf,
+                                content_x,
+                                content_w,
+                                hs,
+                                col,
+                                screen_y,
+                                '^',
+                                1,
+                                theme.preproc_fg,
+                                bg,
+                                false,
+                                underline,
+                            );
+                            draw_cell(
+                                &mut self.buf,
+                                content_x,
+                                content_w,
+                                hs,
+                                col + 1,
+                                screen_y,
+                                caret,
+                                1,
+                                theme.preproc_fg,
+                                bg,
+                                false,
+                                underline,
+                            );
+                        } else if disp_w > 0 {
+                            draw_cell(
+                                &mut self.buf,
+                                content_x,
+                                content_w,
+                                hs,
+                                col,
+                                screen_y,
+                                disp_ch,
+                                disp_w as u8,
+                                fg,
+                                bg,
+                                bold,
+                                underline,
+                            );
+                        }
+                        col = col.saturating_add(disp_w);
+                        byte_in_line += ch.len_utf8();
+                    }
+
+                    // Emacs-like full-line region highlight: when the newline
+                    // ending this line is inside the region, extend the region
+                    // background to the right edge of the window.
+                    if newline_in_region {
+                        let start_col = col.saturating_sub(hs).min(content_w);
+                        for sx in start_col..content_w {
+                            self.buf.set(
+                                content_x + sx,
+                                screen_y,
+                                Cell {
+                                    ch: ' ',
+                                    width: 1,
+                                    fg: theme.fg,
+                                    bg: theme.region_bg,
+                                    bold: false,
+                                    reverse: false,
+                                    underline: false,
+                                },
+                            );
+                        }
+                    }
+
+                    // Continuation / truncation markers on the last column.
+                    if truncate {
+                        if col > content_w {
+                            write_marker(
+                                &mut self.buf,
+                                content_x + content_w - 1,
+                                screen_y,
+                                '$',
+                                theme.border_fg,
+                                theme.bg,
+                            );
+                        }
+                    } else if row_idx + 1 < rows.len() {
+                        write_marker(
+                            &mut self.buf,
+                            content_x + content_w - 1,
+                            screen_y,
+                            '\\',
+                            theme.border_fg,
+                            theme.bg,
+                        );
+                    }
+                }
+                row += 1;
+            }
+            line_idx += 1;
+        }
+
+        if is_active && !cursor_set && content_w > 0 && text_h > 0 {
+            cursor_pos = (
+                content_x + content_w.saturating_sub(1),
+                rect.y + (text_h - 1) as u16,
+            );
+        }
+
+        // Render mode line.
+        let ml_y = rect.modeline_y();
+        let (ml_fg, ml_bg) = if is_active {
+            (theme.modeline_active_fg, theme.modeline_active_bg)
+        } else {
+            (theme.modeline_inactive_fg, theme.modeline_inactive_bg)
+        };
+        let status = match (buf.read_only, buf.modified) {
+            (true, true) => "%*",
+            (true, false) => "%%",
+            (false, true) => "**",
+            (false, false) => "--",
+        };
+        let pct = if total_lines <= text_h {
+            "All".to_string()
+        } else if top_line == 0 {
+            "Top".to_string()
+        } else if top_line + text_h >= total_lines {
+            "Bot".to_string()
+        } else {
+            format!("{}%", (top_line * 100) / total_lines.max(1))
+        };
+        let def_marker = if is_active && editor.macro_recording.is_some() {
+            " Def"
+        } else {
+            ""
+        };
+        let modeline = format!(
+            "-U:{status}- {}   {pct} ({}, {})  ({}{def_marker})",
+            buf.name,
+            pt_line + 1,
+            pt_col + 1,
+            mode.name(),
+        );
+        let fill = " ".repeat(rect.width as usize);
+        self.buf.put_str(rect.x, ml_y, rect.width, &fill, ml_fg, ml_bg, false);
+        self.buf.put_str(rect.x, ml_y, rect.width, &modeline, ml_fg, ml_bg, is_active);
+
+        Some(cursor_pos)
+    }
+
+    fn render_bottom_row(&mut self, editor: &Editor) -> Option<(u16, u16)> {
+        let y = editor.term_height.saturating_sub(1);
+        let w = editor.term_width;
+        let theme = self.theme;
+
+        if let Some(mini) = &editor.minibuffer {
+            let input_str = mini.value();
+            let full = format!("{}{}", mini.prompt, input_str);
+            let prompt_w = mini
+                .prompt
+                .chars()
+                .map(|c| c.width().unwrap_or(1))
+                .sum::<usize>();
+            let input_total_w = input_str
+                .chars()
+                .map(|c| c.width().unwrap_or(1))
+                .sum::<usize>();
+            let before_pt = mini.input.slice_to_string(0, mini.point);
+            let input_w = before_pt
+                .chars()
+                .map(|c| c.width().unwrap_or(1))
+                .sum::<usize>();
+            let cursor_abs = prompt_w + input_w;
+            let view_off = if cursor_abs >= w as usize {
+                cursor_abs + 1 - w as usize
+            } else {
+                0
+            };
+            self.buf.put_str_scrolled(
+                0,
+                y,
+                w,
+                &full,
+                theme.fg,
+                theme.bg,
+                false,
+                view_off,
+            );
+
+            // Render horizontal fido-mode inline completions after the input.
+            let mut x = (prompt_w + input_total_w)
+                .saturating_sub(view_off)
+                .min(w as usize) as u16;
+            if x.saturating_add(4) < w {
+                if mini.candidates.is_empty() {
+                    if !input_str.is_empty() && !mini.mode.is_history_only() {
+                        self.buf.put_str(
+                            x,
+                            y,
+                            w.saturating_sub(x),
+                            " [No match]",
+                            theme.error_fg,
+                            theme.bg,
+                            false,
+                        );
+                    }
+                } else if mini.candidates.len() == 1 {
+                    let s = format!(" [{}]", mini.candidates[0].display);
+                    let fg = if mini.candidates[0].display.ends_with('/')
+                        || mini.candidates[0].display == "."
+                    {
+                        theme.dir_fg
+                    } else {
+                        theme.type_fg
+                    };
+                    self.buf.put_str(
+                        x,
+                        y,
+                        w.saturating_sub(x),
+                        &s,
+                        fg,
+                        theme.bg,
+                        true,
+                    );
+                } else {
+                    self.buf.put_str(x, y, w - x, " {", theme.comment_fg, theme.bg, false);
+                    x += 2;
+                    let total = mini.candidates.len();
+                    let max_x = w.saturating_sub(1);
+                    for offset in 0..total {
+                        if x >= max_x {
+                            break;
+                        }
+                        let idx = (mini.selected_idx + offset) % total;
+                        let name = &mini.candidates[idx].display;
+                        let name_w = name.chars().map(|c| c.width().unwrap_or(1)).sum::<usize>() as u16;
+                        if offset > 0 {
+                            if x + 3 + name_w > max_x {
+                                self.buf.put_str(
+                                    x,
+                                    y,
+                                    max_x.saturating_sub(x),
+                                    "…",
+                                    theme.comment_fg,
+                                    theme.bg,
+                                    false,
+                                );
+                                x = (x + 1).min(max_x);
+                                break;
+                            }
+                            self.buf.put_str(
+                                x,
+                                y,
+                                max_x.saturating_sub(x),
+                                " | ",
+                                theme.comment_fg,
+                                theme.bg,
+                                false,
+                            );
+                            x += 3;
+                        }
+                        let avail = max_x.saturating_sub(x);
+                        let is_first = offset == 0;
+                        let fg = if name.ends_with('/') || name == "." {
+                            theme.dir_fg
+                        } else if is_first {
+                            theme.type_fg
+                        } else {
+                            theme.comment_fg
+                        };
+                        self.buf.put_str(x, y, avail, name, fg, theme.bg, is_first);
+                        x = (x + name_w).min(max_x);
+                    }
+                    if x < w {
+                        self.buf.put_str(x, y, w - x, "}", theme.comment_fg, theme.bg, false);
+                    }
+                }
+            }
+
+            let cx = cursor_abs
+                .saturating_sub(view_off)
+                .min(w.saturating_sub(1) as usize) as u16;
+            return Some((cx, y));
+        }
+
+        if let Some(is) = &editor.isearch {
+            let prompt = is.prompt();
+            let fg = if is.failing { theme.error_fg } else { theme.fg };
+            self.buf.put_str(0, y, w, &prompt, fg, theme.bg, false);
+            let cx = prompt
+                .chars()
+                .map(|c| c.width().unwrap_or(1))
+                .sum::<usize>()
+                .min(w.saturating_sub(1) as usize) as u16;
+            return Some((cx, y));
+        }
+
+        if let Some(qr) = &editor.query_replace {
+            let prompt = qr.prompt();
+            self.buf
+                .put_str(0, y, w, &prompt, theme.fg, theme.bg, false);
+            return None;
+        }
+
+        if let Some(msg) = &editor.echo_msg {
+            self.buf
+                .put_str(0, y, w, msg, theme.fg, theme.bg, false);
+        }
+        None
+    }
+}
