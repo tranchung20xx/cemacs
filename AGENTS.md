@@ -1,0 +1,9 @@
+- This project will not design to be extensible like emacs all buffer is a buffer, buffer can change and buffer can not change
+- Because of buffer so everything SHOULD BE FIT AND WORK WITH OTHER NATURALLY without asking
+- Behaviours of command copy from EMACS
+- Is it possible to use piece tree buffer instead of gap buffer like original emacs, will it affect to tree-sitter ?
+- This emacs clone will be mainly focus on tree-sitter because regex is difficult
+- Everything rely on focused buffer directory instead of original opened directory
+- Mimic emacs command interactive with other of it command
+- LLM dont need to add command to save token
+- noted.md sync with doded.md and reverse
