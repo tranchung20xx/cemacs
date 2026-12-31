@@ -218,9 +218,18 @@ impl Buffer {
         }
         let pos = pos.min(self.text.len());
         let pre_point = self.point;
+        let pre_mark = self.mark;
+        let pre_mark_active = self.mark_active;
         self.text.insert(pos, s);
         self.invalidate_syntax_from(pos);
-        self.undo.record_insert(pos, s, pre_point, coalesce);
+        self.undo.record_insert(
+            pos,
+            s,
+            pre_point,
+            pre_mark,
+            pre_mark_active,
+            coalesce,
+        );
         self.modified = true;
         if let Some(m) = self.mark.as_mut()
             && *m >= pos
@@ -244,9 +253,12 @@ impl Buffer {
         }
         let end = end.min(self.text.len());
         let pre_point = self.point;
+        let pre_mark = self.mark;
+        let pre_mark_active = self.mark_active;
         let removed = self.text.delete(start, end);
         self.invalidate_syntax_from(start);
-        self.undo.record_delete(start, &removed, pre_point);
+        self.undo
+            .record_delete(start, &removed, pre_point, pre_mark, pre_mark_active);
         self.modified = true;
         let delta = end - start;
         if self.point > end {
@@ -343,10 +355,17 @@ impl Buffer {
         if self.read_only {
             return false;
         }
-        if let Some(new_pt) = self.undo.undo(&mut self.text, self.point) {
-            self.point = new_pt.min(self.text.len());
+        if let Some((new_pt, new_mark, new_mark_active)) = self.undo.undo(
+            &mut self.text,
+            self.point,
+            self.mark,
+            self.mark_active,
+        ) {
+            let len = self.text.len();
+            self.point = new_pt.min(len);
+            self.mark = new_mark.map(|m| m.min(len));
+            self.mark_active = new_mark_active;
             self.modified = true;
-            self.mark_active = false;
             self.clear_syntax_cache();
             true
         } else {
@@ -358,10 +377,17 @@ impl Buffer {
         if self.read_only {
             return false;
         }
-        if let Some(new_pt) = self.undo.redo(&mut self.text, self.point) {
-            self.point = new_pt.min(self.text.len());
+        if let Some((new_pt, new_mark, new_mark_active)) = self.undo.redo(
+            &mut self.text,
+            self.point,
+            self.mark,
+            self.mark_active,
+        ) {
+            let len = self.text.len();
+            self.point = new_pt.min(len);
+            self.mark = new_mark.map(|m| m.min(len));
+            self.mark_active = new_mark_active;
             self.modified = true;
-            self.mark_active = false;
             self.clear_syntax_cache();
             true
         } else {

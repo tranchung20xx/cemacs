@@ -67,6 +67,24 @@ impl ModeId {
             _ => None,
         }
     }
+
+    pub fn auto_indents_on_ret(self) -> bool {
+        matches!(
+            self,
+            ModeId::Rust | ModeId::C | ModeId::Go | ModeId::Python | ModeId::Json | ModeId::Toml
+        )
+    }
+
+    pub fn keywords(self) -> &'static [&'static str] {
+        match self {
+            ModeId::Rust => RUST_KEYWORDS,
+            ModeId::C => C_KEYWORDS,
+            ModeId::Go => GO_KEYWORDS,
+            ModeId::Python => PYTHON_KEYWORDS,
+            ModeId::Json => JSON_KEYWORDS,
+            _ => &[],
+        }
+    }
 }
 
 pub fn detect_mode(path: Option<&Path>, content: &str) -> ModeId {

@@ -221,6 +221,161 @@ fn compilation_streams_output_and_jumps_to_error() {
 }
 
 #[test]
+fn compilation_navigation_keys_stay_in_buffer_and_ret_jumps_to_source() {
+    let dir = temp_dir("nav");
+    let src = dir.join("demo.rs");
+    fs::write(&src, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+
+    let mut ed = Editor::new(100, 30);
+    let cmd = "printf 'demo.rs:2:3: error: first\\ndemo.rs:4:2: error: second\\n'";
+    commands::start_compilation(&mut ed, cmd, &dir);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ed.compilation_running() && Instant::now() < deadline {
+        ed.poll_compilation();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ed.compilation_running());
+    let errors = ed.compilation.as_ref().unwrap().errors.clone();
+    assert_eq!(errors.len(), 2);
+
+    let point_for_line = |ed: &mut Editor, line: usize| {
+        let buf = ed.active_buffer_mut();
+        buf.text.line_col_to_byte(line, 0)
+    };
+    let expected0 = point_for_line(&mut ed, errors[0].buf_line);
+    let expected1 = point_for_line(&mut ed, errors[1].buf_line);
+    assert_ne!(expected0, expected1);
+
+    // Single 'n' moves point within the compilation buffer, wrapping around.
+    ed.handle_key(KeyStroke::char('n'));
+    assert_eq!(ed.active_buffer().name, "*compilation*");
+    assert_eq!(ed.active_buffer().major_mode, ModeId::Compilation);
+    assert_eq!(ed.compilation.as_ref().unwrap().current_error, Some(0));
+    assert_eq!(ed.active_buffer().point, expected0);
+
+    ed.handle_key(KeyStroke::char('n'));
+    assert_eq!(ed.active_buffer().name, "*compilation*");
+    assert_eq!(ed.active_buffer().major_mode, ModeId::Compilation);
+    assert_eq!(ed.compilation.as_ref().unwrap().current_error, Some(1));
+    assert_eq!(ed.active_buffer().point, expected1);
+
+    ed.handle_key(KeyStroke::char('n'));
+    assert_eq!(ed.active_buffer().name, "*compilation*");
+    assert_eq!(ed.compilation.as_ref().unwrap().current_error, Some(0));
+    assert_eq!(ed.active_buffer().point, expected0);
+
+    // 'p' moves backward and wraps around too.
+    ed.handle_key(KeyStroke::char('p'));
+    assert_eq!(ed.active_buffer().name, "*compilation*");
+    assert_eq!(ed.active_buffer().major_mode, ModeId::Compilation);
+    assert_eq!(ed.compilation.as_ref().unwrap().current_error, Some(1));
+    assert_eq!(ed.active_buffer().point, expected1);
+
+    // RET on the current error line still jumps to the source location.
+    ed.handle_key(KeyStroke::char('p'));
+    assert_eq!(ed.active_buffer().point, expected0);
+    ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
+    assert_eq!(ed.active_buffer().path.as_deref(), Some(src.as_path()));
+    let (line, col) = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line_col(buf.point)
+    };
+    assert_eq!((line + 1, col + 1), (2, 3));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn meta_g_n_still_jumps_to_source_location() {
+    let dir = temp_dir("meta_gn");
+    let src = dir.join("demo.rs");
+    fs::write(&src, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+
+    let mut ed = Editor::new(100, 30);
+    let cmd = "printf 'demo.rs:4:2: error: oops\\n'";
+    commands::start_compilation(&mut ed, cmd, &dir);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ed.compilation_running() && Instant::now() < deadline {
+        ed.poll_compilation();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ed.compilation_running());
+
+    ed.handle_key(KeyStroke::meta('g'));
+    ed.handle_key(KeyStroke::char('n'));
+    assert_eq!(ed.active_buffer().path.as_deref(), Some(src.as_path()));
+    let (line, col) = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line_col(buf.point)
+    };
+    assert_eq!((line + 1, col + 1), (4, 2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generated_special_buffers_do_not_end_with_newline() {
+    let dir = temp_dir("no_newline");
+    let src = dir.join("demo.rs");
+    fs::write(&src, "line1\nline2\nline3\n").unwrap();
+
+    let mut ed = Editor::new(100, 30);
+    ed.execute_command(CommandId::DescribeMode, None);
+    let help = ed
+        .buffers
+        .iter()
+        .find(|b| b.name == "*Help*")
+        .unwrap()
+        .text
+        .to_string();
+    assert!(help.contains("mode"));
+    assert!(!help.ends_with('\n'));
+
+    ed.execute_command(CommandId::ListBuffers, None);
+    let buffer_list = ed
+        .buffers
+        .iter()
+        .find(|b| b.name == "*Buffer List*")
+        .unwrap()
+        .text
+        .to_string();
+    assert!(buffer_list.contains("*Help*"));
+    assert!(!buffer_list.ends_with('\n'));
+
+    // Compilation header, streamed output, and finish status leave no suffix newline.
+    let cmd = "printf 'demo.rs:2:3: error: first\\ndemo.rs:3:1: warning: second\\n'";
+    commands::start_compilation(&mut ed, cmd, &dir);
+    assert!(!ed.active_buffer().text.to_string().ends_with('\n'));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ed.compilation_running() && Instant::now() < deadline {
+        ed.poll_compilation();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ed.compilation_running());
+    let compilation = ed.active_buffer().text.to_string();
+    assert!(compilation.contains("demo.rs:2:3: error: first"));
+    assert!(compilation.contains("demo.rs:3:1: warning: second"));
+    assert!(compilation.contains("Compilation finished"));
+    assert!(!compilation.ends_with('\n'));
+
+    // Kill also leaves no trailing newline.
+    commands::start_compilation(&mut ed, "sleep 5", &dir);
+    ed.execute_command(CommandId::KillCompilation, None);
+    let killed = ed.active_buffer().text.to_string();
+    assert!(killed.contains("Compilation killed"));
+    assert!(!killed.ends_with('\n'));
+
+    // Spawn error leaves no trailing newline.
+    let missing = dir.join("does_not_exist");
+    commands::start_compilation(&mut ed, "true", &missing);
+    let spawn_err = ed.active_buffer().text.to_string();
+    assert!(spawn_err.contains("Compilation error"));
+    assert!(!spawn_err.ends_with('\n'));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn wdired_save_ctrl_x_ctrl_s_and_abort_ctrl_c_esc() {
     let dir = temp_dir("wdired_keys");
     fs::write(dir.join("old.txt"), "data").unwrap();

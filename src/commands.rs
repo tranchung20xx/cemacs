@@ -65,7 +65,7 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
                 ed.ensure_active_visible();
                 return;
             }
-            CommandId::Newline | CommandId::Yank => {
+            CommandId::Newline | CommandId::NewlineAndIndent | CommandId::Yank => {
                 delete_region_if_active(ed);
             }
             _ => {}
@@ -232,6 +232,47 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
             let s = "\n".repeat(count);
             ed.active_buffer_mut().insert_at_point(&s, false);
             ed.active_buffer_mut().deactivate_mark();
+        }
+        CommandId::NewlineAndIndent => {
+            if check_ro(ed) {
+                return;
+            }
+            if raw_count <= 0 {
+                return;
+            }
+            let (mode, line, point_in_line, tab_width, indent_tabs_mode) = {
+                let buf = ed.active_buffer_mut();
+                let line_idx = buf.text.byte_to_line(buf.point);
+                let (line_start, line_end) = buf.text.line_range(line_idx);
+                let line = buf.text.slice_to_string(line_start, line_end);
+                let point_in_line = buf
+                    .point
+                    .saturating_sub(line_start)
+                    .min(line_end.saturating_sub(line_start));
+                (
+                    buf.major_mode,
+                    line,
+                    point_in_line,
+                    buf.tab_width,
+                    buf.indent_tabs_mode,
+                )
+            };
+            let indent = crate::indent::indentation_for_newline(
+                mode,
+                &line,
+                point_in_line,
+                tab_width,
+                indent_tabs_mode,
+            );
+            let mut s = "\n".repeat(count);
+            s.push_str(&indent);
+            let buf = ed.active_buffer_mut();
+            buf.insert_at_point(&s, false);
+            buf.deactivate_mark();
+            ed.ensure_active_visible();
+        }
+        CommandId::CompletionAtPoint => {
+            crate::completion::completion_at_point(ed);
         }
         CommandId::OpenLine => {
             if check_ro(ed) {
@@ -1117,7 +1158,20 @@ fn move_current_line(ed: &mut Editor, down: bool, count: usize) {
     if check_ro(ed) {
         return;
     }
+    if count == 0 {
+        return;
+    }
     let buf = ed.active_buffer_mut();
+    if buf.mark_active
+        && let Some((lo, hi)) = buf.active_region()
+    {
+        move_region_lines(buf, lo, hi, down, count);
+    } else {
+        move_single_line(buf, down, count);
+    }
+}
+
+fn move_single_line(buf: &mut Buffer, down: bool, count: usize) {
     let initial_line = buf.text.byte_to_line(buf.point);
     let (initial_start, _) = buf.text.line_range(initial_line);
     let col_off = buf.point.saturating_sub(initial_start);
@@ -1163,6 +1217,150 @@ fn move_current_line(ed: &mut Editor, down: bool, count: usize) {
             let (new_start, _) = buf.text.line_range(line);
             buf.point = (new_start + col_off).min(buf.text.len());
         }
+    }
+}
+
+fn line_col_byte_clamped(buf: &mut Buffer, line: usize, col: usize) -> usize {
+    let total = buf.text.line_count();
+    let len = buf.text.len();
+    if line >= total {
+        return len;
+    }
+    let (start, end) = buf.text.line_range(line);
+    (start + col).min(end)
+}
+
+fn move_region_lines(buf: &mut Buffer, lo: usize, hi: usize, down: bool, count: usize) {
+    let len = buf.text.len();
+    let lo = lo.min(len);
+    let hi = hi.min(len);
+    if hi <= lo {
+        return;
+    }
+
+    let lo_line = buf.text.byte_to_line(lo);
+    let mut hi_line = buf.text.byte_to_line(hi);
+    let trailing_boundary = hi == buf.text.line_start(hi_line);
+    if trailing_boundary && hi_line > lo_line {
+        hi_line -= 1;
+    }
+    if hi_line < lo_line {
+        hi_line = lo_line;
+    }
+
+    let total = buf.text.line_count();
+    let trailing_newline = len > 0 && buf.text.byte_at(len - 1) == b'\n';
+    let last_movable = if trailing_newline {
+        total.saturating_sub(2)
+    } else {
+        total.saturating_sub(1)
+    };
+    if hi_line > last_movable {
+        return;
+    }
+
+    let block_len = hi_line - lo_line + 1;
+    let steps = if down {
+        last_movable.saturating_sub(hi_line).min(count)
+    } else {
+        lo_line.min(count)
+    };
+    if steps == 0 {
+        return;
+    }
+
+    let old_point = buf.point.min(len);
+    let old_mark = buf.mark.map(|m| m.min(len));
+    let point_line = buf.text.byte_to_line(old_point);
+    let (point_start, _) = buf.text.line_range(point_line);
+    let point_col = old_point.saturating_sub(point_start);
+    let mark_info = old_mark.map(|m| {
+        let line = buf.text.byte_to_line(m);
+        let (start, _) = buf.text.line_range(line);
+        (m, line, m.saturating_sub(start))
+    });
+
+    let map_position = |pos: usize, old_line: usize, col: usize| -> (usize, usize) {
+        if trailing_boundary && pos == hi {
+            let new_hi = if down {
+                hi_line + steps
+            } else {
+                hi_line - steps
+            };
+            return (new_hi + 1, 0);
+        }
+        if old_line >= lo_line && old_line <= hi_line {
+            let new_line = if down {
+                old_line + steps
+            } else {
+                old_line - steps
+            };
+            (new_line, col)
+        } else if down && old_line > hi_line && old_line <= hi_line + steps {
+            (old_line - block_len, col)
+        } else if !down && old_line < lo_line && old_line + steps >= lo_line {
+            (old_line + block_len, col)
+        } else {
+            (old_line, col)
+        }
+    };
+
+    let (new_point_line, new_point_col) = map_position(old_point, point_line, point_col);
+    let new_mark_info = mark_info.map(|(pos, line, col)| {
+        let (new_line, new_col) = map_position(pos, line, col);
+        (new_line, new_col)
+    });
+
+    let (span_lo, span_hi) = if down {
+        (lo_line, hi_line + steps)
+    } else {
+        (lo_line - steps, hi_line)
+    };
+    let span_count = span_hi - span_lo + 1;
+    let mut old_starts = Vec::with_capacity(span_count);
+    let mut old_lens = Vec::with_capacity(span_count);
+    let mut contents = Vec::with_capacity(span_count);
+    for line in span_lo..=span_hi {
+        let (start, end) = buf.text.line_range(line);
+        old_starts.push(start);
+        old_lens.push(end - start);
+        contents.push(buf.text.slice_to_string(start, end));
+    }
+
+    let mut new_order = Vec::with_capacity(span_count);
+    if down {
+        for line in (hi_line + 1)..=(hi_line + steps) {
+            new_order.push(line - span_lo);
+        }
+        for line in lo_line..=hi_line {
+            new_order.push(line - span_lo);
+        }
+    } else {
+        for line in lo_line..=hi_line {
+            new_order.push(line - span_lo);
+        }
+        for line in span_lo..=(lo_line - 1) {
+            new_order.push(line - span_lo);
+        }
+    }
+
+    let mut replacement = String::new();
+    for (idx, &old_idx) in new_order.iter().enumerate() {
+        if idx > 0 {
+            replacement.push('\n');
+        }
+        replacement.push_str(&contents[old_idx]);
+    }
+
+    let span_start = old_starts[0];
+    let span_end = old_starts[span_count - 1] + old_lens[span_count - 1];
+    buf.delete(span_start, span_end);
+    buf.insert(span_start, &replacement, false);
+
+    let new_point = line_col_byte_clamped(buf, new_point_line, new_point_col);
+    buf.point = new_point;
+    if let Some((new_line, new_col)) = new_mark_info {
+        buf.mark = Some(line_col_byte_clamped(buf, new_line, new_col));
     }
 }
 
@@ -3123,45 +3321,78 @@ pub fn poll_compilation(ed: &mut Editor) -> bool {
 }
 
 fn append_compilation_line(ed: &mut Editor, text: &str) -> usize {
+    let text = text.trim_end_matches('\n');
     let Some(buf) = ed.buffers.iter_mut().find(|b| b.name == "*compilation*") else {
         return 0;
     };
-    let line_idx = buf.text.line_count().saturating_sub(1);
     let was_ro = buf.read_only;
     buf.read_only = false;
     let end = buf.text.len();
-    buf.text.insert(end, text);
+    let needs_separator = !text.is_empty() && end > 0 && buf.text.char_before(end) != Some('\n');
+    let separator_len = usize::from(needs_separator);
+    if needs_separator {
+        buf.text.insert(end, "\n");
+    }
+    let line_start = end + separator_len;
+    if !text.is_empty() {
+        buf.text.insert(line_start, text);
+    }
+    let line_idx = buf.text.byte_to_line(line_start);
     buf.clear_syntax_cache();
     buf.modified = false;
     buf.read_only = was_ro;
     line_idx
 }
 
-fn jump_to_compilation_error(ed: &mut Editor, delta: isize) {
-    let target = {
-        let Some(comp) = ed.compilation.as_mut() else {
-            ed.message("No compilation buffer");
-            return;
-        };
-        if comp.errors.is_empty() {
-            ed.message("No errors found");
-            return;
-        }
-        let len = comp.errors.len() as isize;
-        let next_idx = match comp.current_error {
-            None => {
-                if delta >= 0 {
-                    0
-                } else {
-                    (len - 1) as usize
-                }
+fn select_compilation_error(
+    ed: &mut Editor,
+    delta: isize,
+) -> Option<crate::compile::CompilationError> {
+    let comp = ed.compilation.as_mut()?;
+    if comp.errors.is_empty() {
+        return None;
+    }
+    let len = comp.errors.len() as isize;
+    let next_idx = match comp.current_error {
+        None => {
+            if delta >= 0 {
+                0
+            } else {
+                (len - 1) as usize
             }
-            Some(cur) => ((cur as isize + delta).rem_euclid(len)) as usize,
-        };
-        comp.current_error = Some(next_idx);
-        comp.errors[next_idx].clone()
+        }
+        Some(cur) => ((cur as isize + delta).rem_euclid(len)) as usize,
+    };
+    comp.current_error = Some(next_idx);
+    Some(comp.errors[next_idx].clone())
+}
+
+fn jump_to_compilation_error(ed: &mut Editor, delta: isize) {
+    if ed.compilation.is_none() {
+        ed.message("No compilation buffer");
+        return;
+    }
+    let Some(target) = select_compilation_error(ed, delta) else {
+        ed.message("No errors found");
+        return;
     };
     visit_compilation_error(ed, &target);
+}
+
+fn move_to_compilation_error_in_buffer(ed: &mut Editor, delta: isize) {
+    if ed.compilation.is_none() {
+        ed.message("No compilation buffer");
+        return;
+    }
+    let Some(target) = select_compilation_error(ed, delta) else {
+        ed.message("No errors found");
+        return;
+    };
+    let buf = ed.active_buffer_mut();
+    let max_line = buf.text.line_count().saturating_sub(1);
+    let line = target.buf_line.min(max_line);
+    buf.point = buf.text.line_col_to_byte(line, 0);
+    ed.ensure_active_visible();
 }
 
 fn visit_compilation_error(ed: &mut Editor, err: &crate::compile::CompilationError) {
@@ -3210,11 +3441,11 @@ pub fn handle_compilation_key(ed: &mut Editor, key: KeyStroke) -> bool {
             true
         }
         Key::Char('n') => {
-            execute(ed, CommandId::NextError, None);
+            move_to_compilation_error_in_buffer(ed, 1);
             true
         }
         Key::Char('p') => {
-            execute(ed, CommandId::PreviousError, None);
+            move_to_compilation_error_in_buffer(ed, -1);
             true
         }
         Key::Char('g') => {

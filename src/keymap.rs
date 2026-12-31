@@ -165,6 +165,8 @@ pub enum CommandId {
     // Editing
     SelfInsert,
     Newline,
+    NewlineAndIndent,
+    CompletionAtPoint,
     DeleteChar,
     BackwardDeleteChar,
     KillWord,
@@ -297,6 +299,8 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::BackwardParagraph, name: "backward-paragraph", doc: "Move backward to start of paragraph." },
     // Editing
     CommandSpec { id: CommandId::Newline, name: "newline", doc: "Insert a newline at point." },
+    CommandSpec { id: CommandId::NewlineAndIndent, name: "newline-and-indent", doc: "Insert a newline and indent according to the major mode." },
+    CommandSpec { id: CommandId::CompletionAtPoint, name: "completion-at-point", doc: "Complete the word or path at point." },
     CommandSpec { id: CommandId::DeleteChar, name: "delete-char", doc: "Delete N characters forward." },
     CommandSpec { id: CommandId::BackwardDeleteChar, name: "backward-delete-char", doc: "Delete N characters backward." },
     CommandSpec { id: CommandId::KillWord, name: "kill-word", doc: "Kill characters forward to end of word." },
@@ -547,6 +551,11 @@ pub fn default_global_keymap() -> Keymap {
     km.bind(&[m(' ')], CommandId::JustOneSpace);
     km.bind(&[m('q')], CommandId::FillParagraph);
     km.bind(&[key(Key::Tab)], CommandId::IndentForTab);
+    km.bind(
+        &[KeyStroke::new(false, true, false, Key::Tab)],
+        CommandId::CompletionAtPoint,
+    );
+    km.bind(&[cm('i')], CommandId::CompletionAtPoint);
     km.bind(&[c(',')], CommandId::DuplicateLine);
     km.bind(&[m('p')], CommandId::MoveLineUp);
     km.bind(&[m('n')], CommandId::MoveLineDown);

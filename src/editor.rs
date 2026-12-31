@@ -53,6 +53,7 @@ pub struct Editor {
     pub clipboard_last: Option<String>,
     pub global_keymap: Keymap,
     pub minibuffer: Option<Minibuffer>,
+    pub completion: Option<crate::completion::CompletionPopup>,
     pub history: History,
     pub history_file: Option<PathBuf>,
     pub isearch: Option<ISearchState>,
@@ -114,6 +115,7 @@ impl Editor {
             clipboard_last: None,
             global_keymap: keymap::default_global_keymap(),
             minibuffer: None,
+            completion: None,
             history: History::default(),
             history_file: None,
             isearch: None,
@@ -482,6 +484,7 @@ impl Editor {
     }
 
     pub fn get_or_create_special_buffer(&mut self, name: &str, mode: ModeId, content: &str) -> BufferId {
+        let content = content.trim_end_matches('\n');
         let id = if let Some(existing) = self.buffers.iter_mut().find(|b| b.name == name) {
             existing.read_only = false;
             existing.set_content(content);
@@ -517,6 +520,7 @@ impl Editor {
         let mut mb = Minibuffer::new(mode, prompt, initial);
         mb.base_dir = self.active_buffer_dir();
         self.minibuffer = Some(mb);
+        self.completion = None;
         self.echo_msg = None;
         commands::refresh_minibuffer_completions(self);
     }
@@ -613,6 +617,15 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, raw_key: KeyStroke) {
+        if crate::completion::handle_popup_key(self, raw_key) {
+            return;
+        }
+        let popup_was_active = self.completion.is_some();
+        self.handle_key_inner(raw_key);
+        crate::completion::update_after_key(self, raw_key, popup_was_active);
+    }
+
+    fn handle_key_inner(&mut self, raw_key: KeyStroke) {
         // Auto-revert dired buffers when their directories changed externally.
         self.poll_dired_auto_revert();
 
@@ -858,6 +871,17 @@ impl Editor {
                 self.echo_msg = None;
                 let arg = self.prefix_arg.take();
                 self.prefix_building = false;
+                let cmd = if cmd == CommandId::Newline
+                    && key.code == Key::Enter
+                    && !key.ctrl
+                    && !key.meta
+                    && !key.shift
+                    && self.active_buffer().major_mode.auto_indents_on_ret()
+                {
+                    CommandId::NewlineAndIndent
+                } else {
+                    cmd
+                };
                 self.execute_command(cmd, arg);
             }
             Lookup::Unbound => {

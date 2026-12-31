@@ -24,6 +24,8 @@ struct ChangeGroup {
     /// the pre-edit point while on the undo stack, and the post-edit point
     /// while on the redo stack.
     point: usize,
+    mark: Option<usize>,
+    mark_active: bool,
 }
 
 /// Emacs-style grouped undo/redo history.
@@ -125,7 +127,15 @@ impl UndoLog {
         self.finalize_current();
     }
 
-    pub fn record_insert(&mut self, pos: usize, text: &str, pre_point: usize, coalesce: bool) {
+    pub fn record_insert(
+        &mut self,
+        pos: usize,
+        text: &str,
+        pre_point: usize,
+        pre_mark: Option<usize>,
+        pre_mark_active: bool,
+        coalesce: bool,
+    ) {
         if !self.enabled || text.is_empty() {
             return;
         }
@@ -154,6 +164,8 @@ impl UndoLog {
             self.current = Some(ChangeGroup {
                 ops: Vec::new(),
                 point: pre_point,
+                mark: pre_mark,
+                mark_active: pre_mark_active,
             });
         }
         if let Some(group) = self.current.as_mut() {
@@ -175,7 +187,14 @@ impl UndoLog {
         }
     }
 
-    pub fn record_delete(&mut self, pos: usize, text: &str, pre_point: usize) {
+    pub fn record_delete(
+        &mut self,
+        pos: usize,
+        text: &str,
+        pre_point: usize,
+        pre_mark: Option<usize>,
+        pre_mark_active: bool,
+    ) {
         if !self.enabled || text.is_empty() {
             return;
         }
@@ -186,6 +205,8 @@ impl UndoLog {
             self.current = Some(ChangeGroup {
                 ops: Vec::new(),
                 point: pre_point,
+                mark: pre_mark,
+                mark_active: pre_mark_active,
             });
         }
         if let Some(group) = self.current.as_mut() {
@@ -231,13 +252,19 @@ impl UndoLog {
 
     /// Perform one undo step against `gap`, returning the restored point.
     /// Returns `None` if there is nothing further to undo.
-    pub fn undo(&mut self, gap: &mut GapBuffer, current_point: usize) -> Option<usize> {
+    pub fn undo(
+        &mut self,
+        gap: &mut GapBuffer,
+        current_point: usize,
+        current_mark: Option<usize>,
+        current_mark_active: bool,
+    ) -> Option<(usize, Option<usize>, bool)> {
         if !self.in_undo_chain {
             self.finalize_current();
             self.coalesce_count = 0;
             self.last_insert_end = None;
             if self.after_undo_break && !self.redo_stack.is_empty() {
-                return self.redo(gap, current_point);
+                return self.redo(gap, current_point, current_mark, current_mark_active);
             }
             self.after_undo_break = false;
             self.in_undo_chain = true;
@@ -247,24 +274,38 @@ impl UndoLog {
             return None;
         };
         let restore_point = group.point;
+        let restore_mark = group.mark.map(|m| m.min(gap.len()));
+        let restore_mark_active = group.mark_active;
         group.point = current_point;
+        group.mark = current_mark.map(|m| m.min(gap.len()));
+        group.mark_active = current_mark_active;
         Self::apply_inverse(&group, gap);
         self.redo_stack.push(group);
-        Some(restore_point.min(gap.len()))
+        Some((restore_point.min(gap.len()), restore_mark, restore_mark_active))
     }
 
     /// Perform one redo step against `gap`, returning the restored point.
     /// Returns `None` if there is nothing to redo.
-    pub fn redo(&mut self, gap: &mut GapBuffer, current_point: usize) -> Option<usize> {
+    pub fn redo(
+        &mut self,
+        gap: &mut GapBuffer,
+        current_point: usize,
+        current_mark: Option<usize>,
+        current_mark_active: bool,
+    ) -> Option<(usize, Option<usize>, bool)> {
         self.in_undo_chain = false;
         self.after_undo_break = false;
         let Some(mut group) = self.redo_stack.pop() else {
             return None;
         };
         let restore_point = group.point;
+        let restore_mark = group.mark.map(|m| m.min(gap.len()));
+        let restore_mark_active = group.mark_active;
         group.point = current_point;
+        group.mark = current_mark.map(|m| m.min(gap.len()));
+        group.mark_active = current_mark_active;
         Self::apply_forward(&group, gap);
         self.undo_stack.push(group);
-        Some(restore_point.min(gap.len()))
+        Some((restore_point.min(gap.len()), restore_mark, restore_mark_active))
     }
 }

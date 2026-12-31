@@ -354,6 +354,11 @@ impl Renderer {
             self.render_divider(div);
         }
 
+        // Render in-buffer completion popup over the windows, before the
+        // bottom echo/minibuffer row and cursor.
+        let buffer_cursor = cursor_pos;
+        self.render_completion_popup(editor, buffer_cursor);
+
         // Render echo area / minibuffer on the bottom row.
         if let Some(mini_cursor) = self.render_bottom_row(editor) {
             cursor_pos = mini_cursor;
@@ -790,6 +795,146 @@ impl Renderer {
         self.buf.put_str(rect.x, ml_y, rect.width, &modeline, ml_fg, ml_bg, is_active);
 
         Some(cursor_pos)
+    }
+
+    fn fit_popup_text(text: &str, max_width: usize) -> String {
+        if max_width == 0 {
+            return String::new();
+        }
+        let total: usize = text
+            .chars()
+            .map(|c| UnicodeWidthChar::width(c).unwrap_or(1))
+            .sum();
+        if total <= max_width {
+            return text.to_string();
+        }
+        let mut out = String::new();
+        let mut used = 0usize;
+        for ch in text.chars() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(1);
+            if used + w >= max_width {
+                break;
+            }
+            out.push(ch);
+            used += w;
+        }
+        out.push('…');
+        out
+    }
+
+    fn render_completion_popup(&mut self, editor: &Editor, cursor_pos: (u16, u16)) {
+        let Some(popup) = editor.completion.as_ref() else {
+            return;
+        };
+        if popup.candidates.is_empty() || editor.minibuffer.is_some() {
+            return;
+        }
+        let w = self.buf.width;
+        let area_h = self.buf.height.saturating_sub(1);
+        if w < 3 || area_h < 3 {
+            return;
+        }
+
+        let max_visible = 8usize;
+        let visible_rows = popup.candidates.len().min(max_visible);
+        let box_h = (visible_rows + 2).min(area_h as usize);
+        if box_h < 3 {
+            return;
+        }
+        let visible_rows = box_h - 2;
+
+        let max_name_w = popup
+            .candidates
+            .iter()
+            .map(|c| {
+                c.display
+                    .chars()
+                    .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(1))
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        // Minimal box: top/bottom rules, vertical side borders, and text
+        // directly attached to the left border with no inner padding.
+        let box_w = (max_name_w + 2).clamp(3, w as usize) as u16;
+        let inner_w = box_w.saturating_sub(2) as usize;
+
+        let start_idx = if popup.selected_idx >= visible_rows {
+            popup.selected_idx + 1 - visible_rows
+        } else {
+            0
+        };
+
+        let cursor_y = cursor_pos.1;
+        let below = cursor_y.saturating_add(1);
+        let y = if below + box_h as u16 <= area_h {
+            below
+        } else if cursor_y >= box_h as u16 {
+            cursor_y - box_h as u16
+        } else {
+            0
+        };
+        let x = if cursor_pos.0 + box_w <= w {
+            cursor_pos.0
+        } else {
+            w.saturating_sub(box_w)
+        };
+
+        let theme = self.theme;
+        let bg = theme.bg;
+        let fg = theme.fg;
+        let border_fg = theme.border_fg;
+
+        // Fill the whole popup box so underlying buffer text cannot show
+        // through; then draw the border and rows.
+        for row in 0..box_h as u16 {
+            self.buf.put_str(
+                x,
+                y + row,
+                box_w,
+                &" ".repeat(box_w as usize),
+                fg,
+                bg,
+                false,
+            );
+        }
+        let top = "_".repeat(box_w as usize);
+        let bottom = "‾".repeat(box_w as usize);
+        self.buf.put_str(x, y, box_w, &top, border_fg, bg, false);
+        self.buf.put_str(x, y + box_h as u16 - 1, box_w, &bottom, border_fg, bg, false);
+
+        for row in 0..visible_rows {
+            let row_y = y + 1 + row as u16;
+            let idx = start_idx + row;
+            let Some(cand) = popup.candidates.get(idx) else {
+                break;
+            };
+            let selected = idx == popup.selected_idx;
+            let row_bg = if selected { theme.region_bg } else { bg };
+            self.buf.put_str(
+                x,
+                row_y,
+                box_w,
+                &" ".repeat(box_w as usize),
+                fg,
+                row_bg,
+                false,
+            );
+            self.buf.put_str(x, row_y, 1, "|", border_fg, bg, false);
+            if box_w >= 2 {
+                self.buf.put_str(x + box_w - 1, row_y, 1, "|", border_fg, bg, false);
+            }
+            let shown = Self::fit_popup_text(&cand.display, inner_w);
+            self.buf.put_str(
+                x + 1,
+                row_y,
+                inner_w as u16,
+                &shown,
+                fg,
+                row_bg,
+                selected,
+            );
+        }
     }
 
     fn render_bottom_row(&mut self, editor: &Editor) -> Option<(u16, u16)> {
