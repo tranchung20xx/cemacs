@@ -578,7 +578,7 @@ pub fn default_global_keymap() -> Keymap {
 
     // Files & Buffers
     km.bind(&[c('x'), c('f')], CommandId::FindFile);
-    km.bind(&[c('x'), c('g')], CommandId::FindFileAtPoint);
+    km.bind(&[c('x'), c('d')], CommandId::FindFileAtPoint);
     km.bind(&[c('x'), c('s')], CommandId::SaveBuffer);
     km.bind(&[c('x'), c('w')], CommandId::WriteFile);
     km.bind(&[c('x'), k('s')], CommandId::SaveSomeBuffers);

@@ -758,7 +758,6 @@ impl Editor {
 
         // Global quit cancels minibuffer/isearch/query-replace/prefix, unless
         // the pending key sequence plus C-g is an explicitly bound command
-        // (e.g. `C-x C-g` find-file-at-point).
         if key == KeyStroke::ctrl('g') {
             let mut seq = self.pending_keys.clone();
             seq.push(key);

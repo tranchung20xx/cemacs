@@ -53,15 +53,15 @@
 - ctags-like tags support: read/generate tags and jump to definitions
 - find file at point should be find file but can do more
 - remove the trailing endline in M-x compile and other commands
-
 - move line also compatible with marked region (selected line block moves with point/mark and selection)
 - corfu cape like completion system with dabbrev, keyword, and file; popup captures only C-p/C-n/C-g/Tab/RET (C-n/Tab next, C-p previous, RET accept, C-g cancel), other keys pass through and refresh or close
 
 - add a simple TOML config file (~/.config/cemacs/config.toml) for editor settings, key bindings, ordered decode rules, and layout overrides, with keys.conf fallback and reload support
 - add RET-and-indent for programming modes with basic brace/colon indentation
 - add an eframe/egui GUI backend as a thin paint/input layer over the existing Frame renderer, keeping the terminal backend as default and preserving all editor behavior
-
 - rectangle-mark-mode will be replaced by multiple cursor
+
 
 - ffap should have the ux of file-find
 - add the / to the dired buffer name and highlight it, eg in list buffer
+- change the ffap to C-x C-d
