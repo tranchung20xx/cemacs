@@ -152,3 +152,55 @@ fn kill_ring_append_prepend_and_pop() {
     assert_eq!(kr.yank_pop(), Some("first"));
     assert_eq!(kr.yank_pop(), Some("head-second-tail"));
 }
+
+#[test]
+fn undo_back_to_saved_state_clears_modified_flag() {
+    let path = std::env::temp_dir().join(format!(
+        "cemacs_modified_test_{}_{}.txt",
+        std::process::id(),
+        1
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut buf = Buffer::new(BufferId(7), "test");
+    buf.set_content("");
+    buf.insert_at_point("a", false);
+    buf.undo.push_boundary();
+    buf.save_to(&path).unwrap();
+    assert!(!buf.modified);
+
+    buf.insert_at_point("b", false);
+    buf.undo.push_boundary();
+    assert!(buf.modified);
+
+    // Undo back to the saved revision clears `*`.
+    assert!(buf.undo());
+    assert_eq!(buf.text.to_string(), "a");
+    assert!(!buf.modified);
+
+    // Redo leaves the saved revision again.
+    assert!(buf.redo());
+    assert_eq!(buf.text.to_string(), "ab");
+    assert!(buf.modified);
+
+    // Undoing past the saved revision stays modified.
+    assert!(buf.undo());
+    assert!(buf.undo());
+    assert_eq!(buf.text.to_string(), "");
+    assert!(buf.modified);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn duplicate_consecutive_marks_are_not_pushed_to_mark_ring() {
+    let mut buf = Buffer::new(BufferId(8), "test");
+    buf.set_content("abcdef");
+    buf.set_mark(2);
+    buf.set_mark(2);
+    buf.set_mark(2);
+    assert!(buf.mark_ring.is_empty());
+    buf.set_mark(4);
+    assert_eq!(buf.mark_ring, vec![2]);
+    buf.set_mark(4);
+    assert_eq!(buf.mark_ring, vec![2]);
+}

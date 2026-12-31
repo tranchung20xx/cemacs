@@ -20,19 +20,30 @@ Legend: `[x]` done · `[~]` partially done · `[ ]` not started
 - [x] **#17** smart system clipboard integration (`wl-copy`/`xclip`/`xsel`/`pbcopy`/`clip`; kills mirror to clipboard, external clipboard text is imported on `C-y`; Memory backend for tests).
 - [x] **#18** `C-DEL` (C-Backspace) works like `M-DEL`.
 - [x] **#19** comment command (`comment-dwim`, bound to `C-x C-;`; originally planned `C-;`).
+- [x] **#22** `grep-find` (`M-g r`) command using `rg`: prompts with the editable command line `Grep find: rg -uu --no-heading --color=never -nSe ''` (point inside the quotes) so flags/pattern can be changed easily, runs it in the focused buffer's directory, and streams parsed file:line hits into `*compilation*` with `n`/`p`/RET jumping, `g` recompile, and clean "Grep finished with no matches" handling.
+- [x] **#23** `fd-find` (`M-g f`) command: runs `fd --type f --unrestricted --exclude .git --color=never --strip-cwd-prefix` in the focused buffer's directory, caches sorted relative paths once, and picks a file via fido minibuffer completion (flex filter, `C-s`/`C-r` rotate, `Tab` complete, `RET` open, typed literal paths open new buffers).
+- [x] **#79** compilation mode coloring: strips ANSI SGR escape sequences from compile/grep output into per-line styled spans (16/256/truecolor fg/bg, bold/underline/reverse, state across lines), and adds Emacs-style semantic colors for file paths, line/column numbers, severity keywords, headers, started commands, finished/no-match/abnormal status lines.
+- [x] **#80** path-completion prompts (find-file, write-file, insert-file, and dired dir/create/rename/copy) always list hidden dotfiles and dot-directories; in-buffer path completion still hides them.
+- [x] **#81** fido uses optimal Emacs-style flex matching as its sole completion style: dynamic-programming alignment over query/candidate characters with consecutive-match and word/path-boundary bonuses, gap penalties, case-insensitive subsequence matching, and no greedy false rejections.
+- [x] **#82** Java programming mode (`ModeId::Java`): `.java` detection, keywords, types, strings, char literals, `//` and `/* */` comments across lines, comment prefix, brace RET indentation, in-buffer completion, and basic snippets.
+- [x] **#26** dired delete moves entries to the freedesktop.org trash (`files/` + `.trashinfo` with percent-encoded original path and deletion date, unique collision names), falling back to permanent deletion when trash is unavailable.
 :line[:col]`, URLs) and fallback to the find-file prompt; integrate with the focused-buffer directory.
 - [x] **#68** RET-and-indent for Rust/C/Go/Python/JSON/TOML with lightweight opener/closer (`{`/`(`/`[` and `}`/`)`/`]`) and Python `:` heuristics, honoring tab/spaces settings, replacing active delete-selection regions, inserting multiple newlines with a prefix count followed by indentation once, and undoing newline+indent as a single edit.
 - [x] **#69** move-line (`M-n` / `M-p`) with active region moves the selected block of logical lines together while preserving point/mark byte columns, selection orientation and `mark_active`; undo/redo restores text, point, mark, and mark state.
 - [x] **#70** Corfu/Cape-style in-buffer completion popup with automatic typing and manual `M-TAB` / `C-M-i` / `M-x completion-at-point` triggers, dabbrev/keyword/file sources, child-window overlay rendering, and minimal popup key capture (`C-p`/`C-n`/`C-g`/`Tab`/`RET`; `C-n`/`Tab` next, `C-p` previous, `RET` accept, `C-g` cancel; other keys pass through and refresh or close).
-- [ ] **#22** add `grep-find` command using `rg`.
-- [ ] **#23** fd mode to bulk find files in current directory tree, compatible with fido.
+- [x] **#71** ffap (`C-x C-d`) has find-file UX: when a target is found the Find file prompt opens prefilled with it so it can be edited and accepted with RET; no target falls back to the Find file prompt, missing paths open as new-file buffers like `C-x C-f`, and files/URLs/directories (with `:line[:col]` jump) keep their behavior on submit.
+- [x] **#72** dired buffer names end with `/` (e.g. `src/`), are Directory-highlighted in `*Buffer List*`, and appear as directory-colored candidates in fido switch-buffer; the mode-line shows the slashed name plainly. Directory entries inside the dired listing omit the trailing `/`.
+- [x] **#73** minibuffer editing keys like a normal buffer: `M-f`/`C-Right`, `M-b`/`C-Left` word movement, `M-d`, `M-DEL`/`C-Backspace`, `M-<`/`M->`, and `C-k` share the buffer word helpers and kill ring with `C-y` yank.
+- [x] **#74** `M-x` fido candidates include recent command history first (deduplicated against the command list), while `M-p`/`M-n` still navigate history.
+- [x] **#75** simple snippet system: `~/.config/cemacs/snippets` (`trigger<TAB>body` with `\n`/`\t`/`\\` escapes), small mode-scoped built-ins, Tab auto-expansion when the token before point matches a trigger, and `M-x insert-snippet` fido picker; expansions indent continuation lines and undo as one edit.
+- [x] **#76** real Emacs `C-M-f`/`C-M-b` bind to `forward-sexp`/`backward-sexp` (nested balanced expressions, strings with escapes, atoms, count/negative prefix); `M-f`/`M-b` and `C-Left`/`C-Right` remain word movement.
+- [x] **#77** per-buffer comment syntax when the major mode has none: `comment-dwim` prompts for a prefix and remembers it on that buffer; `M-x set-comment-prefix` sets it explicitly without commenting.
+- [x] **#78** regex search/replace uses Rust `regex` crate syntax (no Emacs regexp translation); command docs state this and tests cover `(?i)`, `\d+`, and named-group `${name}` replacements.
 - [ ] **#62** ctags-like tag support: read/generate a tags file for the focused project and jump to symbol definitions (with completion/history).
 
 ### Batch D — Dired polish
 
-- [ ] **#8** dired move up/down goes to directory when mark not in directory.
 - [ ] **#24** temporary/lock files stored under `.cache` or `~/.local/share/state`, not shown in parent directory.
-- [ ] **#26** dired delete moves to trash when possible.
 
 ### Batch E — Magit-style Git interface
 
@@ -41,8 +52,6 @@ Legend: `[x]` done · `[~]` partially done · `[ ]` not started
 ## Tier 4 — large / architectural
 
 ### Batch F — Buffer model
-
-- [ ] **Buffer model** (AGENTS.md open question) — evaluate replacing the gap buffer with a piece-tree buffer (like modern editors), and analyze its impact on undo/point mapping, line/column indexing, Unicode traversal, and editing performance.
 
 ### Batch G — Editing architecture
 
@@ -54,4 +63,10 @@ Legend: `[x]` done · `[~]` partially done · `[ ]` not started
 
 ### Batch I — Configuration
 
-- [ ] **#67** add a single TOML config at `~/.config/cemacs/config.toml` for editor settings (theme, line numbers, whitespace mode, tab width), key bindings, ordered `[[decode]]` rules, and layout overrides; parse into typed structs with defaults, warn and continue on invalid config, keep the existing `keys.conf` reader as a deprecated fallback, apply settings through existing APIs, and support `M-x reload-config`.
+- [ ] **#67** add a single TOML config at `~/.config/cemacs/config.toml` for editor settings (theme, line numbers, whitespace mode, tab width), key bindings, ordered `[[decode]]` rules, and layout overrides; parse into typed structs with defaults, warn and continue on invalid config, keep the existing `keys.conf` reader as a deprecated fallback, apply settings through existing APIs, and support `M-x reload-config`.- [x] **#83** compilation output: stdout and stderr share one `os_pipe` pipe so lines arrive in process write order; byte-wise lossy decoding keeps arbitrary non-UTF-8 output instead of silently truncating at `lines()` errors.
+- [x] **#84** crash-safe persistence: shared `fsutil::atomic_write` writes a same-directory temp file, preserves existing permissions, syncs, and renames (following symlinks); used by buffer save, history save, and unique wdired temp names.
+- [x] **#85** external-change detection checks all file-visiting buffers using `(mtime, size, inode)` fingerprints; dired auto-revert caches the directory stamp and validates entries by metadata before doing a full rescan.
+- [x] **#86** flex scoring ASCII fast path with reusable DP scratch buffers, ordered-subsequence prefilter, and lowercased query computed once; non-ASCII falls back to the original DP.
+- [x] **#87** renderer reuses frame cell buffers via `Renderer::render_into` (zero full-screen clone per frame in the main loop); `AnsiBackend` reuses its front buffer with `clone_from`.
+- [x] **#88** Unix terminal/process hardening: replaced raw `libc` in `src/terminal.rs` and `src/compile.rs` with safe `rustix` syscalls (winsize, termios raw mode, poll, read, process-group kill) and `signal-hook` for SIGWINCH flag registration and SIGTSTP suspend; removed the direct `libc` dependency while keeping the Windows module unchanged.
+- [x] **#89** `directories` path resolution: runtime config/cache/state/data directories now come from `directories::ProjectDirs` (`$XDG_CONFIG_HOME/cemacs`, `$XDG_CACHE_HOME/cemacs`, `$XDG_STATE_HOME/cemacs`, etc.), with the pure `config_dir_from` helper retained for deterministic tests and `history_file_path_from`; added `cache_dir`, `state_dir`, and `data_dir` APIs plus path-resolution tests.

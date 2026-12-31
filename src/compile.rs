@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
+
+use crate::ansi::{AnsiSpan, AnsiStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -21,10 +24,23 @@ pub struct CompilationError {
     pub kind: ErrorKind,
     /// Byte range of the parsed location token within its compilation line.
     pub span: (usize, usize),
+    /// Byte range of the file name within the compilation line.
+    pub path_span: (usize, usize),
+    /// Byte range of the line number within the compilation line.
+    pub line_span: (usize, usize),
+    /// Byte range of the column number when present.
+    pub col_span: Option<(usize, usize)>,
+}
+
+fn shift_range(r: (usize, usize), offset: usize) -> (usize, usize) {
+    (r.0 + offset, r.1 + offset)
 }
 
 fn shifted(mut err: CompilationError, offset: usize) -> CompilationError {
-    err.span = (err.span.0 + offset, err.span.1 + offset);
+    err.span = shift_range(err.span, offset);
+    err.path_span = shift_range(err.path_span, offset);
+    err.line_span = shift_range(err.line_span, offset);
+    err.col_span = err.col_span.map(|r| shift_range(r, offset));
     err
 }
 
@@ -47,9 +63,11 @@ impl CompilationProcess {
             return;
         }
         #[cfg(unix)]
-        unsafe {
+        {
             // The child is started in its own process group (process_group(0)).
-            libc::kill(-(pid as i32), libc::SIGTERM);
+            if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+            }
         }
         #[cfg(windows)]
         {
@@ -64,14 +82,25 @@ impl CompilationProcess {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompilationKind {
+    Compile,
+    Grep,
+}
+
 pub struct CompilationState {
     pub command: String,
     pub dir: PathBuf,
+    pub kind: CompilationKind,
     pub errors: Vec<CompilationError>,
     pub current_error: Option<usize>,
     pub exit_code: Option<i32>,
     pub running: bool,
     pub proc: Option<CompilationProcess>,
+    /// ANSI SGR spans per compilation buffer line (keyed by buffer line).
+    pub ansi_lines: HashMap<usize, Vec<AnsiSpan>>,
+    /// Active ANSI style carried across output lines.
+    pub ansi_state: AnsiStyle,
 }
 
 impl CompilationState {
@@ -79,13 +108,39 @@ impl CompilationState {
         Self {
             command,
             dir,
+            kind: CompilationKind::Compile,
             errors: Vec::new(),
             current_error: None,
             exit_code: None,
             running: false,
             proc: None,
+            ansi_lines: HashMap::new(),
+            ansi_state: AnsiStyle::default(),
         }
     }
+}
+
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Build the default ripgrep command template used by `grep-find`:
+/// `rg -uu --no-heading --color=never -nSe '<pattern>'`.
+pub fn grep_find_command(pattern: &str) -> String {
+    format!(
+        "rg -uu --no-heading --color=never -nSe {}",
+        shell_quote(pattern)
+    )
 }
 
 pub fn spawn_compilation(command: &str, dir: &Path) -> Result<CompilationProcess, String> {
@@ -106,51 +161,54 @@ pub fn spawn_compilation(command: &str, dir: &Path) -> Result<CompilationProcess
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    // Merge stdout and stderr into one pipe so output reaches the
+    // compilation buffer in the same order the process wrote it.
+    let (reader, writer) = os_pipe::pipe().map_err(|e| format!("Failed to create pipe: {e}"))?;
+    let err_writer = writer
+        .try_clone()
+        .map_err(|e| format!("Failed to clone pipe: {e}"))?;
     let mut child = cmd
         .current_dir(dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(err_writer))
         .spawn()
         .map_err(|e| format!("Failed to spawn '{command}': {e}"))?;
+    // Drop the command so the parent does not hold the pipe write ends open
+    // after the child exits.
+    drop(cmd);
 
     let pid = child.id();
     let child_pid = Arc::new(AtomicU32::new(pid));
     let (tx, rx) = mpsc::channel();
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let tx_out = tx.clone();
-    let h_out = stdout.map(|out| {
-        thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                if tx_out.send(CompilationMsg::Line(line)).is_err() {
-                    break;
-                }
-            }
-        })
-    });
-
-    let tx_err = tx.clone();
-    let h_err = stderr.map(|err| {
-        thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
-                if tx_err.send(CompilationMsg::Line(line)).is_err() {
-                    break;
-                }
-            }
-        })
-    });
-
     let pid_ref = Arc::clone(&child_pid);
     thread::spawn(move || {
-        if let Some(h) = h_out {
-            let _ = h.join();
-        }
-        if let Some(h) = h_err {
-            let _ = h.join();
+        let mut reader = BufReader::new(reader);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if tx.send(CompilationMsg::Line(line)).is_err() {
+                        // The receiver was dropped; stop the child so it
+                        // cannot block on a full pipe, then reap it.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        pid_ref.store(0, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
         }
         match child.wait() {
             Ok(status) => {
@@ -195,7 +253,9 @@ pub fn parse_diagnostic_line(
             && line_no > 0
         {
             let file = resolve_path(base_dir, file_str);
-            let end = trimmed.len() - after.len() + num_str.len();
+            let line_start = trimmed.len() - after.len();
+            let end = line_start + num_str.len();
+            let path_start = trimmed.find('"').map(|i| i + 1).unwrap_or(0);
             return Some(shifted(
                 CompilationError {
                     buf_line,
@@ -204,6 +264,9 @@ pub fn parse_diagnostic_line(
                     col: 1,
                     kind: ErrorKind::Error,
                     span: (0, end),
+                    path_span: (path_start, path_start + file_str.len()),
+                    line_span: (line_start, end),
+                    col_span: None,
                 },
                 trim_start,
             ));
@@ -266,7 +329,9 @@ fn parse_parenthesized_location(
     if file.is_empty() || file.chars().any(char::is_whitespace) {
         return None;
     }
-    let inside = s[open + 1..close].trim();
+    let raw_inside = &s[open + 1..close];
+    let inside = raw_inside.trim();
+    let inside_offset = open + 1 + (raw_inside.len() - raw_inside.trim_start().len());
     let (line_part, col_part) = if let Some((l, c)) = inside.split_once(',') {
         (l, Some(c))
     } else if let Some((l, c)) = inside.split_once(':') {
@@ -274,14 +339,25 @@ fn parse_parenthesized_location(
     } else {
         (inside, None)
     };
-    let line_no = line_part.trim().parse::<usize>().ok()?;
+    let line_text = line_part.trim();
+    let line_no = line_text.parse::<usize>().ok()?;
     if line_no == 0 {
         return None;
     }
+    let line_start = inside_offset + inside.find(line_text).unwrap_or(0);
     let col_no = col_part
         .and_then(|c| c.trim().parse::<usize>().ok())
         .filter(|&c| c > 0)
         .unwrap_or(1);
+    let col_span = col_part.and_then(|c| {
+        let ct = c.trim();
+        if ct.is_empty() {
+            return None;
+        }
+        let pos = inside.rfind(ct)?;
+        let start = inside_offset + pos;
+        Some((start, start + ct.len()))
+    });
     Some(CompilationError {
         buf_line,
         file: resolve_path(base_dir, file),
@@ -289,6 +365,9 @@ fn parse_parenthesized_location(
         col: col_no,
         kind,
         span: (0, close + 1),
+        path_span: (0, open),
+        line_span: (line_start, line_start + line_text.len()),
+        col_span,
     })
 }
 
@@ -325,13 +404,17 @@ fn parse_shell_location(
     {
         return None;
     }
+    let line_start = pos + marker.len();
     Some(CompilationError {
         buf_line,
         file: resolve_path(base_dir, file),
         line: line_no,
         col: 1,
         kind,
-        span: (0, pos + marker.len() + digits),
+        span: (0, line_start + digits),
+        path_span: (0, pos),
+        line_span: (line_start, line_start + digits),
+        col_span: None,
     })
 }
 
@@ -361,7 +444,9 @@ fn parse_embedded_location(
             })
             .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
-        let file = before[start..].trim();
+        let raw_before = &before[start..];
+        let file = raw_before.trim();
+        let path_start = start + (raw_before.len() - raw_before.trim_start().len());
         if file.is_empty() || file.contains("://") {
             continue;
         }
@@ -378,8 +463,11 @@ fn parse_embedded_location(
         if line_no == 0 {
             continue;
         }
+        let line_start = pos + 1;
+        let line_end = line_start + digits;
         let mut col_no = 1usize;
-        let mut end = pos + 1 + digits;
+        let mut end = line_end;
+        let mut col_span = None;
         if let Some(rest) = after[digits..].strip_prefix(':') {
             let col_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             if col_digits > 0
@@ -387,7 +475,9 @@ fn parse_embedded_location(
                 && c > 0
             {
                 col_no = c;
-                end += 1 + col_digits;
+                let col_start = line_end + 1;
+                end = col_start + col_digits;
+                col_span = Some((col_start, end));
             }
         }
         return Some(CompilationError {
@@ -397,6 +487,9 @@ fn parse_embedded_location(
             col: col_no,
             kind,
             span: (start, end),
+            path_span: (path_start, path_start + file.len()),
+            line_span: (line_start, line_end),
+            col_span,
         });
     }
     None
@@ -470,7 +563,26 @@ fn parse_colon_location(
         consumed += 1 + c.trim_end().len();
     }
     let start = base;
-    let end = base + (trimmed.len() - after.len()) + consumed;
+    let after_start = trimmed.len() - after.len();
+    let end = base + after_start + consumed;
+    let path_end = after_start.saturating_sub(1);
+    let line_text = line_part.trim();
+    let line_lead = line_part.len() - line_part.trim_start().len();
+    let line_start = after_start + line_lead;
+    let col_span = if parsed_col.is_some()
+        && let Some(c) = col_part
+    {
+        let ctext = c.trim();
+        if ctext.is_empty() {
+            None
+        } else {
+            let clead = c.len() - c.trim_start().len();
+            let cs = after_start + line_part.len() + 1 + clead;
+            Some((base + cs, base + cs + ctext.len()))
+        }
+    } else {
+        None
+    };
 
     Some(CompilationError {
         buf_line,
@@ -479,6 +591,9 @@ fn parse_colon_location(
         col: col_no,
         kind,
         span: (start, end),
+        path_span: (base, base + path_end),
+        line_span: (base + line_start, base + line_start + line_text.len()),
+        col_span,
     })
 }
 

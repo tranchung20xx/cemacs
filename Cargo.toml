@@ -2,13 +2,17 @@
 name = "cemacs"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 unicode-width = "0.2"
 regex = "1"
+os_pipe = "1.2"
+directories = "6"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+rustix = { version = "1.1", features = ["event", "termios", "process", "stdio"] }
+signal-hook = { version = "0.4", default-features = false }
 
 [profile.release]
 lto = "thin"

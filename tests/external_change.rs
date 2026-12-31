@@ -43,15 +43,18 @@ fn unmodified_buffer_reloads_when_file_changes_on_disk() {
     thread::sleep(Duration::from_millis(20));
     fs::write(&path, "two!").unwrap();
 
-    ed.handle_key(KeyStroke::ctrl('f'));
+    assert!(ed.check_external_change());
     assert_eq!(ed.active_buffer().text.to_string(), "two!");
     assert!(!ed.active_buffer().modified);
-    assert_eq!(ed.active_buffer().point, 1);
     assert!(
         ed.echo_msg
             .as_deref()
             .is_some_and(|m| m.contains("changed on disk"))
     );
+
+    // C-f is only used to check point movement here; the reload already happened.
+    ed.handle_key(KeyStroke::ctrl('f'));
+    assert_eq!(ed.active_buffer().point, 1);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -70,7 +73,7 @@ fn modified_buffer_warns_and_revert_command_reloads() {
     thread::sleep(Duration::from_millis(20));
     fs::write(&path, "disk").unwrap();
 
-    ed.handle_key(KeyStroke::ctrl('f'));
+    assert!(ed.check_external_change());
     assert_eq!(ed.active_buffer().text.to_string(), "Xone");
     assert!(ed.active_buffer().modified);
     assert!(ed.active_buffer().disk_conflict);
@@ -103,7 +106,7 @@ fn saving_after_external_change_keeps_buffer_content() {
     thread::sleep(Duration::from_millis(20));
     fs::write(&path, "disk").unwrap();
 
-    ed.handle_key(KeyStroke::ctrl('f'));
+    assert!(ed.check_external_change());
     assert_eq!(ed.active_buffer().text.to_string(), "Xone");
 
     ed.handle_key(KeyStroke::ctrl('x'));
@@ -128,9 +131,62 @@ fn deleted_file_on_disk_is_reported() {
     ed.open_file(&path).unwrap();
     fs::remove_file(&path).unwrap();
 
-    ed.handle_key(KeyStroke::ctrl('f'));
+    assert!(ed.check_external_change());
     assert_eq!(ed.active_buffer().text.to_string(), "one");
     assert_eq!(ed.echo_msg.as_deref(), Some("File deleted on disk"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keypress_alone_does_not_poll_external_changes() {
+    let dir = temp_dir("no_key_poll");
+    let path = dir.join("a.txt");
+    fs::write(&path, "one").unwrap();
+
+    let mut ed = Editor::new(100, 30);
+    ed.open_file(&path).unwrap();
+
+    thread::sleep(Duration::from_millis(20));
+    fs::write(&path, "disk").unwrap();
+
+    // A keypress must not reload the buffer or warn about disk changes.
+    ed.handle_key(KeyStroke::ctrl('f'));
+    assert_eq!(ed.active_buffer().text.to_string(), "one");
+    assert!(!ed.active_buffer().modified);
+    assert!(!ed.active_buffer().disk_conflict);
+    assert!(ed.echo_msg.is_none());
+
+    // The idle-loop poll is what detects the change.
+    assert!(ed.check_external_change());
+    assert_eq!(ed.active_buffer().text.to_string(), "disk");
+    assert!(!ed.active_buffer().modified);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_change_check_covers_non_active_file_buffers() {
+    let dir = temp_dir("non_active");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, "one").unwrap();
+    fs::write(&b, "bee").unwrap();
+
+    let mut ed = Editor::new(100, 30);
+    ed.open_file(&a).unwrap();
+    ed.open_file(&b).unwrap();
+    assert_eq!(ed.active_buffer().name, "b.txt");
+
+    thread::sleep(Duration::from_millis(20));
+    fs::write(&a, "two!").unwrap();
+
+    assert!(ed.check_external_change());
+    let a_buf = ed.buffers.iter().find(|buf| buf.name == "a.txt").unwrap();
+    assert_eq!(a_buf.text.to_string(), "two!");
+    assert!(!a_buf.modified);
+    assert_eq!(ed.active_buffer().name, "b.txt");
+    assert_eq!(ed.active_buffer().text.to_string(), "bee");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::buffer::{FileStamp, file_stamp};
 
 #[cfg(unix)]
 fn meta_mode_bits(meta: &fs::Metadata, _is_dir: bool) -> u32 {
@@ -182,6 +185,9 @@ pub struct DiredState {
     pub sort_reverse: bool,
     pub show_dotfiles: bool,
     pub wdired: Option<WdiredState>,
+    /// Stamp of the directory itself, used to skip full rescans when only
+    /// in-place metadata checks are needed.
+    dir_stamp: Option<FileStamp>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +204,7 @@ impl DiredState {
         let sort_reverse = false;
         let show_dotfiles = true;
         let entries = read_directory(&dir, sort_by, sort_reverse, show_dotfiles)?;
+        let dir_stamp = file_stamp(&dir);
         Ok(Self {
             dir,
             entries,
@@ -205,19 +212,58 @@ impl DiredState {
             sort_reverse,
             show_dotfiles,
             wdired: None,
+            dir_stamp,
         })
     }
 
     pub fn refresh(&mut self) -> io::Result<()> {
         let entries = read_directory(&self.dir, self.sort_by, self.sort_reverse, self.show_dotfiles)?;
+        self.dir_stamp = file_stamp(&self.dir);
         self.apply_entries(entries);
         Ok(())
+    }
+
+    fn entry_metadata_matches(&self, entry: &DiredEntry) -> bool {
+        let path = self.dir.join(&entry.name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() != entry.is_dir
+            || ft.is_symlink() != entry.is_symlink
+            || meta_mode_bits(&meta, entry.is_dir) != entry.mode_bits
+            || meta.len() != entry.size
+            || meta_mtime_secs(&meta) != entry.mtime_secs
+        {
+            return false;
+        }
+        if entry.is_symlink {
+            let target = fs::read_link(&path)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string());
+            if target != entry.symlink_target {
+                return false;
+            }
+        }
+        true
     }
 
     /// Refresh only when the directory contents/metadata changed. Returns
     /// whether `self.entries` was updated.
     pub fn refresh_if_changed(&mut self) -> io::Result<bool> {
+        let stamp = file_stamp(&self.dir);
+        let dir_changed = stamp != self.dir_stamp;
+        if !dir_changed
+            && self
+                .entries
+                .iter()
+                .all(|entry| self.entry_metadata_matches(entry))
+        {
+            return Ok(false);
+        }
+
         let entries = read_directory(&self.dir, self.sort_by, self.sort_reverse, self.show_dotfiles)?;
+        self.dir_stamp = file_stamp(&self.dir);
         let unchanged = entries.len() == self.entries.len()
             && entries.iter().zip(&self.entries).all(|(new, old)| {
                 new.name == old.name
@@ -473,7 +519,7 @@ pub fn format_entry_line(entry: &DiredEntry) -> String {
     let mark = entry.mark.as_char();
     let size = format_size(entry.size);
     let display_name = if entry.is_dir {
-        format!("{}/", entry.name)
+        format!("{}", entry.name)
     } else {
         entry.name.clone()
     };
@@ -734,20 +780,7 @@ pub fn apply_wdired_changes(
 }
 
 fn unique_wdired_temp_path(dir: &Path, idx: usize) -> PathBuf {
-    let pid = std::process::id();
-    for n in 0..1000u32 {
-        let candidate = dir.join(format!(".__cemacs_wdired_tmp_{pid}_{idx}_{n}__"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!(
-        ".__cemacs_wdired_tmp_{pid}_{idx}_{}__",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ))
+    crate::fsutil::unique_temp_path(dir, &format!("wdired_{idx}"))
 }
 
 pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
@@ -775,4 +808,120 @@ pub fn remove_entry(path: &Path, is_dir: bool) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+/// Resolve the XDG trash directory from environment values.
+pub fn trash_dir_from(xdg_data_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("Trash"));
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("Trash"),
+        );
+    }
+    None
+}
+
+pub fn default_trash_dir() -> Option<PathBuf> {
+    trash_dir_from(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn percent_encode_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn deletion_date_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (year, month, day, hour, min) = civil_from_unix(secs);
+    let sec = secs.rem_euclid(60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}")
+}
+
+/// Move `path` into the freedesktop.org trash rooted at `trash_root`,
+/// returning the new location under `files/`. Writes the matching
+/// `.trashinfo` entry (percent-encoded original path + deletion date).
+pub fn trash_entry_in(path: &Path, trash_root: &Path) -> io::Result<PathBuf> {
+    let files = trash_root.join("files");
+    let info = trash_root.join("info");
+    fs::create_dir_all(&files)?;
+    fs::create_dir_all(&info)?;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let base = abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unnamed")
+        .to_string();
+    let mut name = base.clone();
+    let mut suffix = 0u32;
+    while files.join(&name).exists() || info.join(format!("{name}.trashinfo")).exists() {
+        suffix += 1;
+        name = format!("{base}.{suffix}");
+    }
+    let dst = files.join(&name);
+    let info_path = info.join(format!("{name}.trashinfo"));
+    let info_text = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        percent_encode_path(&abs),
+        deletion_date_now()
+    );
+    fs::write(&info_path, info_text)?;
+
+    let moved = match fs::rename(&abs, &dst) {
+        Ok(()) => Ok(()),
+        Err(_) => (|| {
+            let meta = fs::symlink_metadata(&abs)?;
+            copy_recursive(&abs, &dst)?;
+            let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+            remove_entry(&abs, is_dir)
+        })(),
+    };
+    match moved {
+        Ok(()) => Ok(dst),
+        Err(e) => {
+            let _ = fs::remove_file(&info_path);
+            Err(e)
+        }
+    }
+}
+
+/// Delete `path`, moving it to trash when a trash directory is available
+/// (or explicitly provided) and falling back to permanent deletion.
+pub fn remove_entry_trash(
+    path: &Path,
+    is_dir: bool,
+    trash_root_override: Option<&Path>,
+) -> io::Result<()> {
+    let root = trash_root_override
+        .map(Path::to_path_buf)
+        .or_else(default_trash_dir);
+    if let Some(root) = root
+        && trash_entry_in(path, &root).is_ok()
+    {
+        return Ok(());
+    }
+    remove_entry(path, is_dir)
 }

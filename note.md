@@ -18,8 +18,8 @@
 - C-; to comment
 - C-M-b, C-M-f
 - compilation mode can parse the `grep -rn` output
-- add grep-find command but using rg
-- add the fd mode to bulk find file in current directory through all folders, of course compatible with fido
+- [x] add grep-find command but using rg
+- [x] add the fd mode to bulk find file in current directory through all folders, of course compatible with fido
 - temporary file, lock file should not show in it parent directory, instead it can save on .cache or ~/.local/share/state
 - add dired-dwim-target to easy move, copy
 - dired delete can move to trash if possible
@@ -62,6 +62,26 @@
 - add an eframe/egui GUI backend as a thin paint/input layer over the existing Frame renderer, keeping the terminal backend as default and preserving all editor behavior
 - rectangle-mark-mode will be replaced by multiple cursor
 
-- ffap should have the ux of file-find like emacs
-- add the / to the dired buffer name and highlight it, eg in list buffer, may be remove the / in dir in dir buffer
+- ffap has the ux of file-find like emacs: found target opens Find file prompt prefilled for editing + RET; no target opens Find file prompt; missing path opens new-file buffer
+- add the / to the dired buffer name and highlight it in list buffer/fido (done); directory entries inside the dired buffer already omit trailing /
 - fix the M-b M-f and other movement key for minibuffer, minibuffer can interactive like normal buffer
+- add history to M-x
+- add simple snippet system
+- add real emacs M-C-b M-C-f (forward-sexp/backward-sexp)
+- add way to add comment syntax to buffer if not found
+- use rust regex syntax instead of emacs for easy code
+
+- [x] find file always show hiddens file
+- [x] add flex pattern matching to fido (completion-styles '(flex))
+- [x] add java prog mode
+
+- [x] add more color to compilation mode (ANSI colors + semantic compilation faces)
+- async shell command
+- [x] merge compile stdout/stderr in process write order and handle non-UTF-8 output
+- [x] atomic save for buffers/history using a unique same-directory temp file
+- [x] detect external changes for all file buffers with size/inode fingerprints; dired fast metadata check
+- [x] flex matching ASCII fast path and reusable DP scratch buffers
+- [x] reuse renderer frame cells instead of cloning the full screen each frame
+
+- [x] replace libc terminal/process syscalls with rustix and signal-hook
+- [x] use directories crate for runtime config/cache/state/data paths

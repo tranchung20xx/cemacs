@@ -12,7 +12,7 @@ use crate::minibuffer::{History, Minibuffer, MinibufferMode};
 use crate::modes::ModeId;
 use crate::theme::Theme;
 use crate::search::{ISearchState, QueryReplaceState};
-use crate::window::{Divider, Rect, Window, WindowId, WindowNode};
+use crate::window::{Divider, Rect, SplitDir, Window, WindowId, WindowNode};
 
 /// Upper bound for prefix-argument repetition counts so huge `C-u`/numeric
 /// prefixes cannot overflow or trigger enormous allocations/loops.
@@ -40,6 +40,13 @@ impl PrefixArg {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyLookup {
+    Command(CommandId),
+    Prefix,
+    Unbound,
+}
+
 pub struct Editor {
     pub buffers: Vec<Buffer>,
     /// Buffer ids ordered by most recent use (front = current/most recent).
@@ -49,9 +56,11 @@ pub struct Editor {
     pub next_window_id: usize,
     pub active_window: WindowId,
     pub kill_ring: KillRing,
+    pub snippets: crate::snippet::SnippetBook,
     pub clipboard: Clipboard,
     pub clipboard_last: Option<String>,
     pub global_keymap: Keymap,
+    pub mode_keymaps: std::collections::HashMap<ModeId, Keymap>,
     pub minibuffer: Option<Minibuffer>,
     pub completion: Option<crate::completion::CompletionPopup>,
     pub history: History,
@@ -78,6 +87,8 @@ pub struct Editor {
     pub whitespace_mode: bool,
     /// Guess copy/rename destination from another dired window.
     pub dired_dwim_target: bool,
+    /// Test/override location for dired trash deletion; None uses XDG trash.
+    pub trash_dir_override: Option<PathBuf>,
     pub cursor_visible: bool,
     pub theme: Theme,
     pub theme_name: String,
@@ -98,9 +109,15 @@ impl Editor {
              ;; Try C-x C-f to open a file, M-x for commands, C-h b for bindings.\n\n",
         );
 
+        let point_pin = scratch.alloc_pin(scratch.point);
+        let top_pin = scratch.alloc_pin(0);
         let win_id = WindowId(1);
-        let win = Window::new(win_id, scratch_id);
+        let win = Window::new(win_id, scratch_id, point_pin, top_pin);
 
+        let mut snippets = crate::snippet::SnippetBook::builtin();
+        if let Some(path) = crate::config::snippets_file_path() {
+            let _ = snippets.load_user_from(&path);
+        }
         let mut ed = Self {
             buffers: vec![scratch],
             recent_buffers: vec![scratch_id],
@@ -109,11 +126,13 @@ impl Editor {
             next_window_id: 2,
             active_window: win_id,
             kill_ring: KillRing::default(),
+            snippets,
             // Isolated in-memory clipboard by default (tests/embedding); the
             // `main` binary enables the system clipboard explicitly.
             clipboard: Clipboard::memory(None),
             clipboard_last: None,
             global_keymap: keymap::default_global_keymap(),
+            mode_keymaps: keymap::default_mode_keymaps(),
             minibuffer: None,
             completion: None,
             history: History::default(),
@@ -139,6 +158,7 @@ impl Editor {
             delete_selection_mode: true,
             whitespace_mode: true,
             dired_dwim_target: true,
+            trash_dir_override: None,
             cursor_visible: true,
             theme: Theme::gruber_darker(),
             theme_name: "gruber-darker".to_string(),
@@ -205,23 +225,106 @@ impl Editor {
     /// sole authoritative cursor.
     pub fn save_active_point_to_window(&mut self) {
         let pt = self.active_buffer().point;
-        if let Some(w) = self.windows.find_mut(self.active_window) {
-            w.point = pt;
+        let Some((buf_id, point_pin)) = self
+            .windows
+            .find(self.active_window)
+            .map(|w| (w.buffer_id, w.point_pin))
+        else {
+            return;
+        };
+        if let Some(buf) = self.buffers.iter_mut().find(|b| b.id == buf_id) {
+            buf.set_pin(point_pin, pt);
         }
     }
 
     /// Make the selected window's saved point the buffer's current point.
     pub fn restore_active_point_from_window(&mut self) {
-        let Some((buf_id, pt)) = self
+        let Some((buf_id, point_pin)) = self
             .windows
             .find(self.active_window)
-            .map(|w| (w.buffer_id, w.point))
+            .map(|w| (w.buffer_id, w.point_pin))
         else {
             return;
         };
         if let Some(buf) = self.buffers.iter_mut().find(|b| b.id == buf_id) {
+            let pt = buf.pin(point_pin);
             buf.point = pt.min(buf.text.len());
         }
+    }
+
+    pub fn active_window_top(&self) -> usize {
+        let Some(w) = self.windows.find(self.active_window) else {
+            return 0;
+        };
+        let Some(buf) = self.buffers.iter().find(|b| b.id == w.buffer_id) else {
+            return 0;
+        };
+        buf.pin(w.top_pin).min(buf.text.len())
+    }
+
+    pub fn set_active_window_top(&mut self, pos: usize) {
+        let Some((buf_id, top_pin)) = self
+            .windows
+            .find(self.active_window)
+            .map(|w| (w.buffer_id, w.top_pin))
+        else {
+            return;
+        };
+        if let Some(buf) = self.buffers.iter_mut().find(|b| b.id == buf_id) {
+            buf.set_pin(top_pin, pos);
+        }
+    }
+
+    pub fn assign_window_to_buffer(&mut self, window_id: WindowId, buffer_id: BufferId) {
+        let Some(target_point) = self
+            .buffers
+            .iter()
+            .find(|b| b.id == buffer_id)
+            .map(|b| b.point)
+        else {
+            return;
+        };
+        let Some(w) = self.windows.find(window_id) else {
+            return;
+        };
+        let old_buffer_id = w.buffer_id;
+        let old_point_pin = w.point_pin;
+        let old_top_pin = w.top_pin;
+        if let Some(old_buf) = self.buffers.iter_mut().find(|b| b.id == old_buffer_id) {
+            old_buf.release_pin(old_point_pin);
+            old_buf.release_pin(old_top_pin);
+        }
+        let Some(target_buf) = self.buffers.iter_mut().find(|b| b.id == buffer_id) else {
+            return;
+        };
+        let new_point_pin = target_buf.alloc_pin(target_point);
+        let new_top_pin = target_buf.alloc_pin(0);
+        if let Some(w) = self.windows.find_mut(window_id) {
+            w.buffer_id = buffer_id;
+            w.point_pin = new_point_pin;
+            w.top_pin = new_top_pin;
+            w.hscroll = 0;
+            w.goal_col = None;
+        }
+    }
+
+    pub fn split_active_window(&mut self, dir: SplitDir) {
+        let new_id = self.alloc_window_id();
+        let Some((buf_id, point, top)) = self.windows.find(self.active_window).and_then(|w| {
+            let buf = self.buffers.iter().find(|b| b.id == w.buffer_id)?;
+            let len = buf.text.len();
+            Some((w.buffer_id, buf.point.min(len), buf.pin(w.top_pin).min(len)))
+        }) else {
+            return;
+        };
+        let Some(buf) = self.buffers.iter_mut().find(|b| b.id == buf_id) else {
+            return;
+        };
+        let new_point_pin = buf.alloc_pin(point);
+        let new_top_pin = buf.alloc_pin(top);
+        self.windows
+            .split(self.active_window, dir, new_id, new_point_pin, new_top_pin);
+        self.layout();
     }
 
     /// Select another window, preserving the old window's cursor as saved
@@ -418,7 +521,7 @@ impl Editor {
         let base = canon
             .file_name()
             .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
+            .map(|s| format!("{s}/"))
             .unwrap_or_else(|| "/".to_string());
         let name = self.unique_buffer_name(&base);
         let id = self.alloc_buffer_id();
@@ -466,19 +569,8 @@ impl Editor {
     }
 
     pub fn switch_active_window_to_buffer(&mut self, id: BufferId) {
-        let target_pt = self
-            .buffers
-            .iter()
-            .find(|b| b.id == id)
-            .map(|b| b.point)
-            .unwrap_or(0);
-        if let Some(w) = self.windows.find_mut(self.active_window) {
-            w.buffer_id = id;
-            w.point = target_pt;
-            w.top_byte = 0;
-            w.hscroll = 0;
-            w.goal_col = None;
-        }
+        let window_id = self.active_window;
+        self.assign_window_to_buffer(window_id, id);
         self.ensure_active_visible();
         self.note_recent_buffer(id);
     }
@@ -531,61 +623,73 @@ impl Editor {
         commands::dired_auto_revert(self)
     }
 
-    /// Compare the focused buffer's file mtime with the recorded one.
+    /// Compare every file-visiting buffer's fingerprint with the file on
+    /// disk.
     /// - Unmodified buffer: reload silently and report the change.
     /// - Modified buffer: warn once and keep the user's edits.
+    /// Called from the main idle loop rather than from key handling.
     pub fn check_external_change(&mut self) -> bool {
-        let id = self.active_buffer_id();
-        let Some(idx) = self.buffers.iter().position(|b| b.id == id) else {
-            return false;
-        };
-        if self.buffers[idx].path.is_none() || self.buffers[idx].dired.is_some() {
-            return false;
-        }
-        let disk_mtime = self.buffers[idx].disk_mtime();
-        let recorded = self.buffers[idx].mtime;
+        let active_id = self.active_buffer_id();
+        let ids: Vec<BufferId> = self
+            .buffers
+            .iter()
+            .filter(|b| b.path.is_some() && b.dired.is_none())
+            .map(|b| b.id)
+            .collect();
+        let mut changed = false;
 
-        if disk_mtime == recorded {
-            if self.buffers[idx].disk_conflict {
-                self.buffers[idx].disk_conflict = false;
-            }
-            return false;
-        }
-
-        if disk_mtime.is_none() {
-            // File vanished from disk: remember so a later recreation is noticed.
-            let had_file = self.buffers[idx].mtime.is_some();
-            self.buffers[idx].mtime = None;
-            if had_file {
-                self.message("File deleted on disk");
-            }
-            return true;
-        }
-
-        if !self.buffers[idx].modified {
-            match self.buffers[idx].revert_from_disk() {
-                Ok(()) => {
-                    let name = self.buffers[idx].name.clone();
-                    self.message(format!("Reloaded {name} (changed on disk)"));
-                    self.ensure_active_visible();
-                    return true;
+        for id in ids {
+            let Some(idx) = self.buffers.iter().position(|b| b.id == id) else {
+                continue;
+            };
+            let disk_stamp = self.buffers[idx].disk_stamp();
+            let recorded = self.buffers[idx].file_stamp;
+            if disk_stamp == recorded {
+                if self.buffers[idx].disk_conflict {
+                    self.buffers[idx].disk_conflict = false;
                 }
-                Err(e) => {
-                    self.message(format!("Reload failed: {e}"));
-                    return false;
+                continue;
+            }
+
+            if disk_stamp.is_none() {
+                // File vanished from disk: remember so a later recreation is
+                // noticed.
+                let had_file = recorded.is_some();
+                self.buffers[idx].file_stamp = None;
+                if had_file {
+                    self.message("File deleted on disk");
+                    changed = true;
                 }
+                continue;
+            }
+
+            if !self.buffers[idx].modified {
+                match self.buffers[idx].revert_from_disk() {
+                    Ok(()) => {
+                        let name = self.buffers[idx].name.clone();
+                        self.message(format!("Reloaded {name} (changed on disk)"));
+                        if id == active_id {
+                            self.ensure_active_visible();
+                        }
+                        changed = true;
+                    }
+                    Err(e) => {
+                        self.message(format!("Reload failed: {e}"));
+                    }
+                }
+                continue;
+            }
+
+            if !self.buffers[idx].disk_conflict {
+                self.buffers[idx].disk_conflict = true;
+                let name = self.buffers[idx].name.clone();
+                self.message(format!(
+                    "{name} changed on disk, but buffer has unsaved changes (M-x revert-buffer to reload)"
+                ));
+                changed = true;
             }
         }
-
-        if !self.buffers[idx].disk_conflict {
-            self.buffers[idx].disk_conflict = true;
-            let name = self.buffers[idx].name.clone();
-            self.message(format!(
-                "{name} changed on disk, but buffer has unsaved changes (M-x revert-buffer to reload)"
-            ));
-            return true;
-        }
-        false
+        changed
     }
 
     /// Directory the focused buffer belongs to. Commands that need a working
@@ -595,6 +699,11 @@ impl Editor {
         let buf = self.active_buffer();
         if let Some(dired) = &buf.dired {
             return dired.dir.clone();
+        }
+        if buf.major_mode == ModeId::Compilation
+            && let Some(comp) = &self.compilation
+        {
+            return comp.dir.clone();
         }
         if let Some(path) = &buf.path {
             let abs = if path.is_absolute() {
@@ -616,6 +725,22 @@ impl Editor {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
 
+    fn lookup_key(&self, seq: &[KeyStroke]) -> KeyLookup {
+        let mode = self.active_buffer().major_mode;
+        if let Some(map) = self.mode_keymaps.get(&mode) {
+            match map.lookup(seq) {
+                Lookup::Command(cmd) => return KeyLookup::Command(cmd),
+                Lookup::Prefix(_) => return KeyLookup::Prefix,
+                Lookup::Unbound => {}
+            }
+        }
+        match self.global_keymap.lookup(seq) {
+            Lookup::Command(cmd) => KeyLookup::Command(cmd),
+            Lookup::Prefix(_) => KeyLookup::Prefix,
+            Lookup::Unbound => KeyLookup::Unbound,
+        }
+    }
+
     pub fn handle_key(&mut self, raw_key: KeyStroke) {
         if crate::completion::handle_popup_key(self, raw_key) {
             return;
@@ -626,16 +751,6 @@ impl Editor {
     }
 
     fn handle_key_inner(&mut self, raw_key: KeyStroke) {
-        // Auto-revert dired buffers when their directories changed externally.
-        self.poll_dired_auto_revert();
-
-        // Notice external file changes on the focused buffer.
-        let external_msg = if self.check_external_change() {
-            self.echo_msg.clone()
-        } else {
-            None
-        };
-
         // Record keyboard macro (skip while replaying or ending macro).
         if !self.replaying_macro
             && let Some(rec) = self.macro_recording.as_mut()
@@ -709,14 +824,14 @@ impl Editor {
                 raw_key
             };
             self.pending_keys.push(key);
-            match self.global_keymap.lookup(&self.pending_keys) {
-                Lookup::Prefix(_) => {
+            match self.lookup_key(&self.pending_keys) {
+                KeyLookup::Prefix => {
                     self.echo_msg = Some(format!(
                         "Describe key: {}-",
                         format_key_seq(&self.pending_keys)
                     ));
                 }
-                Lookup::Command(cmd) => {
+                KeyLookup::Command(cmd) => {
                     let seq_str = format_key_seq(&self.pending_keys);
                     self.pending_keys.clear();
                     self.awaiting_describe_key = false;
@@ -724,7 +839,7 @@ impl Editor {
                         self.message(format!("{seq_str} runs {} — {}", spec.name, spec.doc));
                     }
                 }
-                Lookup::Unbound => {
+                KeyLookup::Unbound => {
                     let seq_str = format_key_seq(&self.pending_keys);
                     self.pending_keys.clear();
                     self.awaiting_describe_key = false;
@@ -762,7 +877,7 @@ impl Editor {
             let mut seq = self.pending_keys.clone();
             seq.push(key);
             let is_bound = !self.pending_keys.is_empty()
-                && matches!(self.global_keymap.lookup(&seq), Lookup::Command(_));
+                && matches!(self.lookup_key(&seq), KeyLookup::Command(_));
             if !is_bound {
                 self.handle_quit();
                 return;
@@ -792,80 +907,13 @@ impl Editor {
             return;
         }
 
-        // WDired special chords: C-c C-c (commit) and C-c C-k (abort).
-        if self.active_buffer().major_mode == ModeId::Wdired {
-            if self.pending_keys.as_slice() == [KeyStroke::ctrl('c')] {
-                if key == KeyStroke::ctrl('c') {
-                    self.pending_keys.clear();
-                    self.echo_msg = None;
-                    self.execute_command(CommandId::WdiredFinishEdit, None);
-                    return;
-                }
-                if key == KeyStroke::ctrl('k') {
-                    self.pending_keys.clear();
-                    self.echo_msg = None;
-                    self.execute_command(CommandId::WdiredAbortChanges, None);
-                    return;
-                }
-            }
-            if self.pending_keys.is_empty() && key == KeyStroke::ctrl('c') {
-                self.pending_keys.push(key);
-                self.echo_msg = Some("C-c-".to_string());
-                return;
-            }
-        }
-
-        // Buffer-list special keys when in `*Buffer List*`.
-        if self.pending_keys.is_empty()
-            && self.active_buffer().major_mode == ModeId::BufferList
-            && matches!(key.code, Key::Enter | Key::Char('k') | Key::Char('q'))
-            && !key.ctrl
-            && !key.meta
-        {
-            commands::handle_buffer_list_key(self, key);
-            return;
-        }
-
-        // Compilation buffer chords: `C-c C-k` kills the running process.
-        if self.active_buffer().major_mode == ModeId::Compilation {
-            if self.pending_keys.as_slice() == [KeyStroke::ctrl('c')]
-                && key == KeyStroke::ctrl('k')
-            {
-                self.pending_keys.clear();
-                self.echo_msg = None;
-                self.execute_command(CommandId::KillCompilation, None);
-                return;
-            }
-            if self.pending_keys.is_empty() && key == KeyStroke::ctrl('c') {
-                self.pending_keys.push(key);
-                self.echo_msg = Some("C-c-".to_string());
-                return;
-            }
-        }
-
-        // Dired single-key bindings when in `ModeId::Dired`.
-        if self.pending_keys.is_empty()
-            && self.active_buffer().major_mode == ModeId::Dired
-            && commands::handle_dired_key(self, key)
-        {
-            return;
-        }
-
-        // Compilation single-key bindings when in `ModeId::Compilation`.
-        if self.pending_keys.is_empty()
-            && self.active_buffer().major_mode == ModeId::Compilation
-            && commands::handle_compilation_key(self, key)
-        {
-            return;
-        }
-
         // Normal keymap lookup.
         self.pending_keys.push(key);
-        match self.global_keymap.lookup(&self.pending_keys) {
-            Lookup::Prefix(_) => {
+        match self.lookup_key(&self.pending_keys) {
+            KeyLookup::Prefix => {
                 self.echo_msg = Some(format!("{}-", format_key_seq(&self.pending_keys)));
             }
-            Lookup::Command(cmd) => {
+            KeyLookup::Command(cmd) => {
                 self.pending_keys.clear();
                 self.echo_msg = None;
                 let arg = self.prefix_arg.take();
@@ -883,11 +931,11 @@ impl Editor {
                 };
                 self.execute_command(cmd, arg);
             }
-            Lookup::Unbound => {
+            KeyLookup::Unbound => {
                 let prefix_passthrough = self.pending_keys.len() > 1
                     && matches!(
-                        self.global_keymap.lookup(&self.pending_keys[..1]),
-                        Lookup::Prefix(_)
+                        self.lookup_key(&self.pending_keys[..1]),
+                        KeyLookup::Prefix
                     );
                 if prefix_passthrough {
                     let rest: Vec<KeyStroke> = self.pending_keys[1..].to_vec();
@@ -933,14 +981,6 @@ impl Editor {
                     self.message(format!("{seq_str} is undefined"));
                 }
             }
-        }
-
-        // Keep an external-change notice visible unless this key produced a
-        // newer message of its own.
-        if self.echo_msg.is_none()
-            && let Some(msg) = external_msg
-        {
-            self.echo_msg = Some(msg);
         }
     }
 
@@ -1006,10 +1046,8 @@ impl Editor {
             let orig_top = is.origin_top;
             let len = self.active_buffer().text.len();
             self.active_buffer_mut().point = orig_pt.min(len);
-            if let Some(w) = self.windows.find_mut(self.active_window) {
-                w.point = orig_pt.min(len);
-                w.top_byte = orig_top.min(len);
-            }
+            self.save_active_point_to_window();
+            self.set_active_window_top(orig_top.min(len));
             self.ensure_active_visible();
             self.message("Quit");
             return;

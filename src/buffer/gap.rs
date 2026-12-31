@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-/// A UTF-8 byte-based gap buffer with a lazily-rebuilt line-start index.
+/// A UTF-8 byte-based gap buffer with an always-valid line-start index.
 ///
 /// Logical byte indices are in `0..=self.len()` and must fall on UTF-8
 /// character boundaries for edits and slicing.
@@ -11,8 +11,6 @@ pub struct GapBuffer {
     gap_end: usize,
     /// Byte offset of the beginning of each line (`line_starts[0] == 0`).
     line_starts: Vec<usize>,
-    /// Line index from which `line_starts` needs rebuilding (`None` = clean).
-    dirty_from_line: Option<usize>,
 }
 
 impl Default for GapBuffer {
@@ -33,7 +31,6 @@ impl GapBuffer {
             gap_start: 0,
             gap_end: cap,
             line_starts: vec![0],
-            dirty_from_line: None,
         }
     }
 
@@ -43,15 +40,18 @@ impl GapBuffer {
         let extra = 64;
         let mut buf = vec![0; bytes.len() + extra];
         buf[..bytes.len()].copy_from_slice(bytes);
-        let mut gb = Self {
+        let mut line_starts = vec![0];
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        Self {
             buf,
             gap_start: bytes.len(),
             gap_end: bytes.len() + extra,
-            line_starts: vec![0],
-            dirty_from_line: Some(0),
-        };
-        gb.ensure_line_index();
-        gb
+            line_starts,
+        }
     }
 
     #[inline]
@@ -97,7 +97,8 @@ impl GapBuffer {
         }
         if pos < self.gap_start {
             let count = self.gap_start - pos;
-            self.buf.copy_within(pos..self.gap_start, self.gap_end - count);
+            self.buf
+                .copy_within(pos..self.gap_start, self.gap_end - count);
             self.gap_start -= count;
             self.gap_end -= count;
         } else {
@@ -128,67 +129,12 @@ impl GapBuffer {
         debug_assert_eq!(self.len(), logical_len);
     }
 
-    fn mark_dirty_at(&mut self, pos: usize) {
-        let approx_line = if let Some(existing) = self.dirty_from_line {
-            let line = self.find_line_in_prefix(pos, existing);
-            existing.min(line)
-        } else {
-            self.byte_to_line_raw(pos)
-        };
-        self.dirty_from_line = Some(approx_line);
-    }
-
-    fn find_line_in_prefix(&self, pos: usize, limit_line: usize) -> usize {
-        let end = (limit_line + 1).min(self.line_starts.len());
-        match self.line_starts[..end].binary_search(&pos) {
-            Ok(idx) => idx,
-            Err(idx) => idx.saturating_sub(1),
-        }
-    }
-
-    fn byte_to_line_raw(&self, pos: usize) -> usize {
+    fn line_at(&self, pos: usize) -> usize {
         let pos = pos.min(self.len());
         match self.line_starts.binary_search(&pos) {
             Ok(idx) => idx,
             Err(idx) => idx.saturating_sub(1),
         }
-    }
-
-    fn ensure_line_index(&mut self) {
-        let Some(from_line) = self.dirty_from_line.take() else {
-            return;
-        };
-        let from_line = from_line.min(self.line_starts.len().saturating_sub(1));
-        let start_byte = self.line_starts[from_line];
-        self.line_starts.truncate(from_line + 1);
-
-        let total = self.len();
-        if start_byte < self.gap_start {
-            for (i, &b) in self.buf[start_byte..self.gap_start].iter().enumerate() {
-                if b == b'\n' {
-                    self.line_starts.push(start_byte + i + 1);
-                }
-            }
-            let after_start = self.gap_end;
-            let after_end = self.buf.len();
-            let base = self.gap_start;
-            for (i, &b) in self.buf[after_start..after_end].iter().enumerate() {
-                if b == b'\n' {
-                    self.line_starts.push(base + i + 1);
-                }
-            }
-        } else {
-            let off = start_byte + self.gap_len();
-            let end = self.buf.len();
-            for (i, &b) in self.buf[off..end].iter().enumerate() {
-                if b == b'\n' {
-                    self.line_starts.push(start_byte + i + 1);
-                }
-            }
-        }
-
-        // In case trailing newline doesn't exceed total, line_starts always ends <= total.
-        debug_assert!(*self.line_starts.last().unwrap() <= total);
     }
 
     pub fn insert(&mut self, pos: usize, s: &str) {
@@ -198,12 +144,24 @@ impl GapBuffer {
         assert!(pos <= self.len(), "insert out of bounds");
         assert!(self.is_char_boundary(pos), "insert not on char boundary");
 
-        self.mark_dirty_at(pos);
+        let line_idx = self.line_at(pos);
         self.reserve_gap(s.len());
         self.move_gap(pos);
         let bytes = s.as_bytes();
         self.buf[self.gap_start..self.gap_start + bytes.len()].copy_from_slice(bytes);
         self.gap_start += bytes.len();
+
+        let new_starts: Vec<usize> = bytes
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| b == b'\n')
+            .map(|(i, _)| pos + i + 1)
+            .collect();
+        for start in &mut self.line_starts[line_idx + 1..] {
+            *start += bytes.len();
+        }
+        let insert_at = line_idx + 1;
+        self.line_starts.splice(insert_at..insert_at, new_starts);
     }
 
     pub fn delete(&mut self, start: usize, end: usize) -> String {
@@ -211,13 +169,25 @@ impl GapBuffer {
             return String::new();
         }
         assert!(end <= self.len(), "delete out of bounds");
-        assert!(self.is_char_boundary(start), "delete start not on char boundary");
-        assert!(self.is_char_boundary(end), "delete end not on char boundary");
+        assert!(
+            self.is_char_boundary(start),
+            "delete start not on char boundary"
+        );
+        assert!(
+            self.is_char_boundary(end),
+            "delete end not on char boundary"
+        );
 
         let removed = self.slice_to_string(start, end);
-        self.mark_dirty_at(start);
+        let line_idx = self.line_at(start);
+        let k = removed.bytes().filter(|&b| b == b'\n').count();
+        self.line_starts.drain(line_idx + 1..line_idx + 1 + k);
+        let removed_len = end - start;
+        for line_start in &mut self.line_starts[line_idx + 1..] {
+            *line_start -= removed_len;
+        }
         self.move_gap(start);
-        self.gap_end += end - start;
+        self.gap_end += removed_len;
         removed
     }
 
@@ -300,20 +270,17 @@ impl GapBuffer {
         self.slice_to_string(prev, pos).chars().next()
     }
 
-    pub fn line_count(&mut self) -> usize {
-        self.ensure_line_index();
+    pub fn line_count(&self) -> usize {
         self.line_starts.len()
     }
 
-    pub fn line_start(&mut self, line: usize) -> usize {
-        self.ensure_line_index();
+    pub fn line_start(&self, line: usize) -> usize {
         let line = line.min(self.line_starts.len() - 1);
         self.line_starts[line]
     }
 
     /// Byte range `(start, end_without_newline)` for `line`.
-    pub fn line_range(&mut self, line: usize) -> (usize, usize) {
-        self.ensure_line_index();
+    pub fn line_range(&self, line: usize) -> (usize, usize) {
         let last = self.line_starts.len() - 1;
         let line = line.min(last);
         let start = self.line_starts[line];
@@ -326,8 +293,7 @@ impl GapBuffer {
     }
 
     /// Full byte range `(start, end_including_newline)` for `line`.
-    pub fn line_range_with_nl(&mut self, line: usize) -> (usize, usize) {
-        self.ensure_line_index();
+    pub fn line_range_with_nl(&self, line: usize) -> (usize, usize) {
         let last = self.line_starts.len() - 1;
         let line = line.min(last);
         let start = self.line_starts[line];
@@ -339,22 +305,17 @@ impl GapBuffer {
         (start, end)
     }
 
-    pub fn line_text(&mut self, line: usize) -> String {
+    pub fn line_text(&self, line: usize) -> String {
         let (s, e) = self.line_range(line);
         self.slice_to_string(s, e)
     }
 
-    pub fn byte_to_line(&mut self, pos: usize) -> usize {
-        self.ensure_line_index();
-        let pos = pos.min(self.len());
-        match self.line_starts.binary_search(&pos) {
-            Ok(idx) => idx,
-            Err(idx) => idx.saturating_sub(1),
-        }
+    pub fn byte_to_line(&self, pos: usize) -> usize {
+        self.line_at(pos)
     }
 
     /// Returns `(line, char_col)` (both 0-indexed).
-    pub fn byte_to_line_col(&mut self, pos: usize) -> (usize, usize) {
+    pub fn byte_to_line_col(&self, pos: usize) -> (usize, usize) {
         let pos = pos.min(self.len());
         let line = self.byte_to_line(pos);
         let start = self.line_starts[line];
@@ -364,7 +325,7 @@ impl GapBuffer {
 
     /// Converts 0-indexed `(line, char_col)` to a valid UTF-8 byte offset,
     /// clamping to line bounds.
-    pub fn line_col_to_byte(&mut self, line: usize, col: usize) -> usize {
+    pub fn line_col_to_byte(&self, line: usize, col: usize) -> usize {
         let (start, end) = self.line_range(line);
         if col == 0 {
             return start;

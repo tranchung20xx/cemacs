@@ -68,4 +68,4 @@
         my hand little big to sit all the fingers on the home rows, so use vim make me feel not conformable, i prefer press like aan pino
 
 - Well, emacs tips
-    remap caps to ctrl, bye bye emacs pinky, now u only has to learn pianokey board
+    - remap caps to ctrl, bye bye emacs pinky, now u only has to learn pianokey board

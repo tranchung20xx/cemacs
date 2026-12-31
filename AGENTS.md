@@ -6,4 +6,4 @@
 - Mimic emacs command interactive with other of it command
 - LLM dont need to add command to save token
 - noted.md sync with doded.md and reverse
-- Delegate edit work to the opencode CLI by default — including code, tests, and documentation changes (`~/.opencode/bin/opencode`, default free coding model `opencode/deepseek-v4.1-flash-free`); only skip it for an urgent fix, a trivial one-line correction, or if opencode is unavailable, and state why. Run it in an isolated git worktree without committing, export its changes as a patch file, then the main agent must review the patch, verify it applies cleanly, apply it, and run the test suite before accepting it
+- use the model in llama server in localhost to do some lighweight work to reduce token usage as much as possible

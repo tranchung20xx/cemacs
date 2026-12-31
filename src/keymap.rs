@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::modes::ModeId;
+
 /// Normalized key representation matching Emacs chord semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyStroke {
@@ -153,6 +155,8 @@ pub enum CommandId {
     EndOfLine,
     ForwardWord,
     BackwardWord,
+    ForwardSexp,
+    BackwardSexp,
     BeginningOfBuffer,
     EndOfBuffer,
     ScrollUpCommand,
@@ -254,6 +258,8 @@ pub enum CommandId {
     DeleteTrailingWhitespace,
     MarkSexp,
     CommentDwiM,
+    SetCommentPrefix,
+    InsertSnippet,
     LoadTheme,
 
     // Dired & WDired
@@ -264,8 +270,42 @@ pub enum CommandId {
     WdiredFinishEdit,
     WdiredAbortChanges,
 
+    // Mode keymap commands
+    DiredNextLine,
+    DiredPreviousLine,
+    DiredUpDirectory,
+    DiredFindFile,
+    DiredDisplayFile,
+    DiredViewFile,
+    DiredMark,
+    DiredUnmark,
+    DiredBackwardUnmark,
+    DiredFlagDelete,
+    DiredUnmarkAll,
+    DiredToggleMarks,
+    DiredFlaggedDelete,
+    DiredDelete,
+    DiredRename,
+    DiredCopy,
+    DiredCreateDirectory,
+    DiredChmod,
+    DiredSort,
+    DiredToggleDotfiles,
+    DiredRefresh,
+    DiredCopyName,
+    DiredQuit,
+    CompilationGotoError,
+    CompilationNextErrorInBuffer,
+    CompilationPreviousErrorInBuffer,
+    CompilationQuit,
+    BufferListOpen,
+    BufferListKill,
+    BufferListQuit,
+
     // Compilation
     Compile,
+    GrepFind,
+    FdFind,
     Recompile,
     NextError,
     PreviousError,
@@ -289,6 +329,8 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::EndOfLine, name: "move-end-of-line", doc: "Move point to end of current line." },
     CommandSpec { id: CommandId::ForwardWord, name: "forward-word", doc: "Move point forward N words." },
     CommandSpec { id: CommandId::BackwardWord, name: "backward-word", doc: "Move point backward N words." },
+    CommandSpec { id: CommandId::ForwardSexp, name: "forward-sexp", doc: "Move point forward across N balanced expressions." },
+    CommandSpec { id: CommandId::BackwardSexp, name: "backward-sexp", doc: "Move point backward across N balanced expressions." },
     CommandSpec { id: CommandId::BeginningOfBuffer, name: "beginning-of-buffer", doc: "Move point to the beginning of the buffer." },
     CommandSpec { id: CommandId::EndOfBuffer, name: "end-of-buffer", doc: "Move point to the end of the buffer." },
     CommandSpec { id: CommandId::ScrollUpCommand, name: "scroll-up-command", doc: "Scroll text upward (page down)." },
@@ -356,10 +398,10 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
     // Search & Replace
     CommandSpec { id: CommandId::ISearchForward, name: "isearch-forward", doc: "Incremental search forward." },
     CommandSpec { id: CommandId::ISearchBackward, name: "isearch-backward", doc: "Incremental search backward." },
-    CommandSpec { id: CommandId::ISearchForwardRegexp, name: "isearch-forward-regexp", doc: "Incremental regex search forward." },
-    CommandSpec { id: CommandId::ISearchBackwardRegexp, name: "isearch-backward-regexp", doc: "Incremental regex search backward." },
+    CommandSpec { id: CommandId::ISearchForwardRegexp, name: "isearch-forward-regexp", doc: "Incremental regex search forward (Rust regex crate syntax)." },
+    CommandSpec { id: CommandId::ISearchBackwardRegexp, name: "isearch-backward-regexp", doc: "Incremental regex search backward (Rust regex crate syntax)." },
     CommandSpec { id: CommandId::QueryReplace, name: "query-replace", doc: "Interactively replace literal string." },
-    CommandSpec { id: CommandId::QueryReplaceRegexp, name: "query-replace-regexp", doc: "Interactively replace regexp match." },
+    CommandSpec { id: CommandId::QueryReplaceRegexp, name: "query-replace-regexp", doc: "Interactively replace regexp matches (Rust regex crate syntax; replacements use $1/${name})." },
     // Help & Meta
     CommandSpec { id: CommandId::ExecuteExtendedCommand, name: "execute-extended-command", doc: "Read a command name and execute it." },
     CommandSpec { id: CommandId::DescribeKey, name: "describe-key", doc: "Display documentation for a key sequence." },
@@ -382,6 +424,8 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::MarkSexp, name: "mark-sexp", doc: "Set mark at point and move point past the next balanced expression." },
     CommandSpec { id: CommandId::LoadTheme, name: "load-theme", doc: "Switch color theme by name." },
     CommandSpec { id: CommandId::CommentDwiM, name: "comment-dwim", doc: "Comment or uncomment the current line or active region." },
+    CommandSpec { id: CommandId::SetCommentPrefix, name: "set-comment-prefix", doc: "Set this buffer's comment prefix." },
+    CommandSpec { id: CommandId::InsertSnippet, name: "insert-snippet", doc: "Insert a snippet at point (choose with completion)." },
     // Dired & WDired
     CommandSpec { id: CommandId::Dired, name: "dired", doc: "Open directory editor (dired) for a directory." },
     CommandSpec { id: CommandId::DiredJump, name: "dired-jump", doc: "Jump to dired buffer corresponding to current file or directory." },
@@ -389,8 +433,40 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::WdiredChangeToWdiredMode, name: "wdired-change-to-wdired-mode", doc: "Switch a dired buffer into editable wdired mode." },
     CommandSpec { id: CommandId::WdiredFinishEdit, name: "wdired-finish-edit", doc: "Apply wdired changes to disk and return to dired." },
     CommandSpec { id: CommandId::WdiredAbortChanges, name: "wdired-abort-changes", doc: "Abort wdired edits and restore the dired listing." },
+    CommandSpec { id: CommandId::DiredNextLine, name: "dired-next-line", doc: "Move to the next dired entry." },
+    CommandSpec { id: CommandId::DiredPreviousLine, name: "dired-previous-line", doc: "Move to the previous dired entry." },
+    CommandSpec { id: CommandId::DiredUpDirectory, name: "dired-up-directory", doc: "Open the parent directory in dired." },
+    CommandSpec { id: CommandId::DiredFindFile, name: "dired-find-file", doc: "Open the file or directory on this line." },
+    CommandSpec { id: CommandId::DiredDisplayFile, name: "dired-display-file", doc: "Open the entry on this line in another window." },
+    CommandSpec { id: CommandId::DiredViewFile, name: "dired-view-file", doc: "Open the entry on this line." },
+    CommandSpec { id: CommandId::DiredMark, name: "dired-mark", doc: "Mark the entry on this line and move down." },
+    CommandSpec { id: CommandId::DiredUnmark, name: "dired-unmark", doc: "Unmark the entry on this line and move down." },
+    CommandSpec { id: CommandId::DiredBackwardUnmark, name: "dired-backward-unmark", doc: "Unmark the previous entry." },
+    CommandSpec { id: CommandId::DiredFlagDelete, name: "dired-flag-file-deletion", doc: "Flag the entry on this line for deletion and move down." },
+    CommandSpec { id: CommandId::DiredUnmarkAll, name: "dired-unmark-all-marks", doc: "Remove all marks from the listing." },
+    CommandSpec { id: CommandId::DiredToggleMarks, name: "dired-toggle-marks", doc: "Invert marked and unmarked entries." },
+    CommandSpec { id: CommandId::DiredFlaggedDelete, name: "dired-do-flagged-delete", doc: "Delete all flagged entries." },
+    CommandSpec { id: CommandId::DiredDelete, name: "dired-do-delete", doc: "Delete marked entries or the entry on this line." },
+    CommandSpec { id: CommandId::DiredRename, name: "dired-do-rename", doc: "Rename marked entries or the entry on this line." },
+    CommandSpec { id: CommandId::DiredCopy, name: "dired-do-copy", doc: "Copy marked entries or the entry on this line." },
+    CommandSpec { id: CommandId::DiredCreateDirectory, name: "dired-create-directory", doc: "Create a new directory." },
+    CommandSpec { id: CommandId::DiredChmod, name: "dired-do-chmod", doc: "Change mode bits of marked entries." },
+    CommandSpec { id: CommandId::DiredSort, name: "dired-sort-toggle-or-edit", doc: "Cycle the dired sort order." },
+    CommandSpec { id: CommandId::DiredToggleDotfiles, name: "dired-toggle-dotfiles", doc: "Show or hide dotfiles." },
+    CommandSpec { id: CommandId::DiredRefresh, name: "dired-revert", doc: "Refresh the directory listing." },
+    CommandSpec { id: CommandId::DiredCopyName, name: "dired-copy-filename-as-kill", doc: "Copy the entry name on this line to the kill ring." },
+    CommandSpec { id: CommandId::DiredQuit, name: "dired-quit", doc: "Leave dired and switch to another buffer." },
+    CommandSpec { id: CommandId::CompilationGotoError, name: "compilation-goto-error", doc: "Jump to the source location of the error on this line." },
+    CommandSpec { id: CommandId::CompilationNextErrorInBuffer, name: "compilation-next-error-in-buffer", doc: "Move to the next error line inside the compilation buffer." },
+    CommandSpec { id: CommandId::CompilationPreviousErrorInBuffer, name: "compilation-previous-error-in-buffer", doc: "Move to the previous error line inside the compilation buffer." },
+    CommandSpec { id: CommandId::CompilationQuit, name: "compilation-quit", doc: "Leave the compilation buffer." },
+    CommandSpec { id: CommandId::BufferListOpen, name: "buffer-list-open", doc: "Open the buffer on this line." },
+    CommandSpec { id: CommandId::BufferListKill, name: "buffer-list-kill", doc: "Kill the buffer on this line." },
+    CommandSpec { id: CommandId::BufferListQuit, name: "buffer-list-quit", doc: "Leave the buffer list." },
     // Compilation
     CommandSpec { id: CommandId::Compile, name: "compile", doc: "Run a shell command in *compilation* buffer." },
+    CommandSpec { id: CommandId::GrepFind, name: "grep-find", doc: "Edit the rg command line (default: rg -uu --no-heading --color=never -nSe '') and run it in the focused buffer's directory." },
+    CommandSpec { id: CommandId::FdFind, name: "fd-find", doc: "Find a file in the focused buffer's directory tree using fd with fido completion." },
     CommandSpec { id: CommandId::Recompile, name: "recompile", doc: "Re-run the last compilation command." },
     CommandSpec { id: CommandId::NextError, name: "next-error", doc: "Visit the next compilation error." },
     CommandSpec { id: CommandId::PreviousError, name: "previous-error", doc: "Visit the previous compilation error." },
@@ -510,9 +586,9 @@ pub fn default_global_keymap() -> Keymap {
     km.bind(&[m('f')], CommandId::ForwardWord);
     km.bind(&[KeyStroke::new(true, false, false, Key::Right)], CommandId::ForwardWord);
     km.bind(&[m('b')], CommandId::BackwardWord);
-    km.bind(&[cm('b')], CommandId::BackwardWord);
     km.bind(&[KeyStroke::new(true, false, false, Key::Left)], CommandId::BackwardWord);
-    km.bind(&[cm('f')], CommandId::ForwardWord);
+    km.bind(&[cm('b')], CommandId::BackwardSexp);
+    km.bind(&[cm('f')], CommandId::ForwardSexp);
     km.bind(&[m('<')], CommandId::BeginningOfBuffer);
     km.bind(&[m('>')], CommandId::EndOfBuffer);
     km.bind(&[c('v')], CommandId::ScrollUpCommand);
@@ -526,6 +602,8 @@ pub fn default_global_keymap() -> Keymap {
     km.bind(&[m('g'), m('n')], CommandId::NextError);
     km.bind(&[m('g'), k('p')], CommandId::PreviousError);
     km.bind(&[m('g'), m('p')], CommandId::PreviousError);
+    km.bind(&[m('g'), k('r')], CommandId::GrepFind);
+    km.bind(&[m('g'), k('f')], CommandId::FdFind);
     km.bind(&[m('}')], CommandId::ForwardParagraph);
     km.bind(&[m('{')], CommandId::BackwardParagraph);
 
@@ -626,4 +704,64 @@ pub fn default_global_keymap() -> Keymap {
     km.bind(&[c('x'), k('e')], CommandId::CallLastKbdMacro);
 
     km
+}
+
+/// Per-mode keymaps. Looked up before the global keymap for the active
+/// buffer's major mode, so mode bindings are data and describe-key sees them.
+pub fn default_mode_keymaps() -> HashMap<ModeId, Keymap> {
+    let mut maps = HashMap::new();
+
+    let mut dired = Keymap::new();
+    let k = KeyStroke::char;
+    let key = |code| KeyStroke::new(false, false, false, code);
+    dired.bind(&[k('n')], CommandId::DiredNextLine);
+    dired.bind(&[k(' ')], CommandId::DiredNextLine);
+    dired.bind(&[k('p')], CommandId::DiredPreviousLine);
+    dired.bind(&[k('^')], CommandId::DiredUpDirectory);
+    dired.bind(&[key(Key::Enter)], CommandId::DiredFindFile);
+    dired.bind(&[k('f')], CommandId::DiredFindFile);
+    dired.bind(&[k('e')], CommandId::DiredFindFile);
+    dired.bind(&[k('o')], CommandId::DiredDisplayFile);
+    dired.bind(&[k('v')], CommandId::DiredViewFile);
+    dired.bind(&[k('m')], CommandId::DiredMark);
+    dired.bind(&[k('u')], CommandId::DiredUnmark);
+    dired.bind(&[key(Key::Backspace)], CommandId::DiredBackwardUnmark);
+    dired.bind(&[k('d')], CommandId::DiredFlagDelete);
+    dired.bind(&[k('U')], CommandId::DiredUnmarkAll);
+    dired.bind(&[k('t')], CommandId::DiredToggleMarks);
+    dired.bind(&[k('x')], CommandId::DiredFlaggedDelete);
+    dired.bind(&[k('D')], CommandId::DiredDelete);
+    dired.bind(&[k('R')], CommandId::DiredRename);
+    dired.bind(&[k('C')], CommandId::DiredCopy);
+    dired.bind(&[k('+')], CommandId::DiredCreateDirectory);
+    dired.bind(&[k('M')], CommandId::DiredChmod);
+    dired.bind(&[k('s')], CommandId::DiredSort);
+    dired.bind(&[k('.')], CommandId::DiredToggleDotfiles);
+    dired.bind(&[k('g')], CommandId::DiredRefresh);
+    dired.bind(&[k('w')], CommandId::DiredCopyName);
+    dired.bind(&[k('q')], CommandId::DiredQuit);
+    maps.insert(ModeId::Dired, dired);
+
+    let mut comp = Keymap::new();
+    comp.bind(&[key(Key::Enter)], CommandId::CompilationGotoError);
+    comp.bind(&[k('n')], CommandId::CompilationNextErrorInBuffer);
+    comp.bind(&[k('p')], CommandId::CompilationPreviousErrorInBuffer);
+    comp.bind(&[k('g')], CommandId::Recompile);
+    comp.bind(&[k('k')], CommandId::KillCompilation);
+    comp.bind(&[k('q')], CommandId::CompilationQuit);
+    comp.bind(&[KeyStroke::ctrl('c'), KeyStroke::ctrl('k')], CommandId::KillCompilation);
+    maps.insert(ModeId::Compilation, comp);
+
+    let mut buf_list = Keymap::new();
+    buf_list.bind(&[key(Key::Enter)], CommandId::BufferListOpen);
+    buf_list.bind(&[k('k')], CommandId::BufferListKill);
+    buf_list.bind(&[k('q')], CommandId::BufferListQuit);
+    maps.insert(ModeId::BufferList, buf_list);
+
+    let mut wdired = Keymap::new();
+    wdired.bind(&[KeyStroke::ctrl('c'), KeyStroke::ctrl('c')], CommandId::WdiredFinishEdit);
+    wdired.bind(&[KeyStroke::ctrl('c'), KeyStroke::ctrl('k')], CommandId::WdiredAbortChanges);
+    maps.insert(ModeId::Wdired, wdired);
+
+    maps
 }

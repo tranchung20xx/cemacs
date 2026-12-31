@@ -94,8 +94,8 @@ fn human_readable_sizes_and_single_line_header() {
     assert!(!first_line.contains("total"));
     // Entry lines start on the second line (one header line only),
     // with "." and ".." always first.
-    assert!(text.lines().nth(1).unwrap().ends_with(" ./"));
-    assert!(text.lines().nth(2).unwrap().ends_with(" ../"));
+    assert!(text.lines().nth(1).unwrap().ends_with(" ."));
+    assert!(text.lines().nth(2).unwrap().ends_with(" .."));
     let file_line = text.lines().nth(3).unwrap();
     assert!(file_line.contains("a.txt"));
     assert_eq!(text.lines().count(), 4);
@@ -118,7 +118,9 @@ fn dired_open_mark_flag_delete_and_mkdir() {
     fs::write(dir.join("b.txt"), "bbb").unwrap();
     fs::write(dir.join(".hidden"), "h").unwrap();
 
+    let trash = temp_dir("ops_trash");
     let mut ed = Editor::new(100, 30);
+    ed.trash_dir_override = Some(trash.clone());
     ed.open_directory(&dir).unwrap();
     assert_eq!(ed.active_buffer().major_mode, ModeId::Dired);
     assert!(ed.active_buffer().text.to_string().contains(".hidden"));
@@ -140,8 +142,10 @@ fn dired_open_mark_flag_delete_and_mkdir() {
     type_str(&mut ed, "yes\n");
     assert!(!dir.join("a.txt").exists());
     assert!(dir.join("b.txt").exists());
+    assert!(trash.join("files").join("a.txt").exists());
 
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&trash);
 }
 
 #[test]
@@ -515,14 +519,14 @@ fn dired_jump_and_point_on_filename() {
     };
     assert_eq!(col, cemacs::dired::NAME_COL);
     let line_str = ed.active_buffer_mut().text.line_text(line);
-    assert!(line_str.ends_with("sub/"));
+    assert!(line_str.ends_with("sub"));
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn wdired_roundtrips_directory_slash_and_renames_directory() {
-    let dir = temp_dir("slash");
+fn wdired_roundtrips_directory_rename() {
+    let dir = temp_dir("dir_rename");
     fs::create_dir_all(dir.join("sub")).unwrap();
     let state = cemacs::dired::DiredState::new(dir.clone()).unwrap();
     let orig = state.render_text();
@@ -530,8 +534,8 @@ fn wdired_roundtrips_directory_slash_and_renames_directory() {
     let mut lines: Vec<String> = orig.split('\n').map(String::from).collect();
     let sub_line = lines
         .iter()
-        .position(|l| l.ends_with(" sub/"))
-        .expect("directory should have trailing slash");
+        .position(|l| l.ends_with(" sub"))
+        .expect("directory entry should not have trailing slash");
     let (perms, name, target) = parse_wdired_line(&lines[sub_line]).unwrap();
     assert!(perms.starts_with('d'));
     assert_eq!(name, "sub");
@@ -539,10 +543,57 @@ fn wdired_roundtrips_directory_slash_and_renames_directory() {
 
     let col = cemacs::dired::entry_name_col(&lines[sub_line]).unwrap();
     let prefix = lines[sub_line][..col].to_string();
-    lines[sub_line] = format!("{prefix}renamed/");
+    lines[sub_line] = format!("{prefix}renamed");
     let summary = apply_wdired_changes(&dir, &wd.snapshot, &lines).unwrap();
     assert_eq!(summary.renamed, 1);
     assert!(dir.join("renamed").is_dir());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dired_mark_updates_in_place_without_rebuilding_buffer() {
+    let dir = temp_dir("inplace_mark");
+    fs::write(dir.join("a.txt"), "a").unwrap();
+    fs::write(dir.join("b.txt"), "b").unwrap();
+
+    let mut ed = Editor::new(100, 30);
+    ed.open_directory(&dir).unwrap();
+    let before = ed.active_buffer().text.to_string();
+    point_at_dired_name(&mut ed, "a.txt");
+    let line = dired_line_of(&ed, "a.txt");
+    assert!(ed.active_buffer().text.line_text(line).starts_with(' '));
+
+    ed.handle_key(KeyStroke::char('m'));
+
+    let text = ed.active_buffer().text.to_string();
+    assert_eq!(text.len(), before.len());
+    let changed: Vec<usize> = before
+        .bytes()
+        .zip(text.bytes())
+        .enumerate()
+        .filter_map(|(i, (a, b))| (a != b).then_some(i))
+        .collect();
+    assert_eq!(changed.len(), 1, "only the mark column changes");
+    assert!(ed.active_buffer().text.line_text(line).starts_with("* "));
+    assert!(!ed.active_buffer().modified);
+
+    // Point lands at the next entry's filename after marking.
+    let next_line = dired_line_of(&ed, "b.txt");
+    let pt_line = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line(buf.point)
+    };
+    assert_eq!(pt_line, next_line);
+
+    // Toggle marks in place (a unmarked, b marked), then unmark all.
+    ed.handle_key(KeyStroke::char('t'));
+    assert!(ed.active_buffer().text.line_text(line).starts_with(' '));
+    assert!(ed.active_buffer().text.line_text(next_line).starts_with('*'));
+    ed.handle_key(KeyStroke::char('U'));
+    assert!(ed.active_buffer().text.line_text(line).starts_with(' '));
+    assert!(ed.active_buffer().text.line_text(next_line).starts_with(' '));
+    assert!(!ed.active_buffer().modified);
 
     let _ = fs::remove_dir_all(&dir);
 }

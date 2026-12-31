@@ -7,6 +7,13 @@ pub enum SearchDir {
 }
 
 #[derive(Debug, Clone)]
+struct CompiledSearch {
+    query: String,
+    is_regex: bool,
+    regex: Option<Regex>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ISearchState {
     pub dir: SearchDir,
     pub is_regex: bool,
@@ -17,6 +24,7 @@ pub struct ISearchState {
     pub current_idx: Option<usize>,
     pub wrapped: bool,
     pub failing: bool,
+    compiled: Option<CompiledSearch>,
 }
 
 impl ISearchState {
@@ -31,6 +39,7 @@ impl ISearchState {
             current_idx: None,
             wrapped: false,
             failing: false,
+            compiled: None,
         }
     }
 
@@ -64,16 +73,31 @@ impl ISearchState {
             return Some(self.origin_point);
         }
 
-        let Some(re) = build_regex(&self.query, self.is_regex) else {
-            self.failing = true;
-            return None;
-        };
-
-        for m in re.find_iter(text) {
-            if m.start() != m.end() {
-                self.matches.push((m.start(), m.end()));
-            }
+        let needs_compile = !matches!(
+            &self.compiled,
+            Some(c) if c.query == self.query && c.is_regex == self.is_regex
+        );
+        if needs_compile {
+            let query = self.query.clone();
+            let is_regex = self.is_regex;
+            let regex = build_regex(&query, is_regex);
+            self.compiled = Some(CompiledSearch {
+                query,
+                is_regex,
+                regex,
+            });
         }
+        let new_matches: Vec<(usize, usize)> = {
+            let Some(re) = self.compiled.as_ref().and_then(|c| c.regex.as_ref()) else {
+                self.failing = true;
+                return None;
+            };
+            re.find_iter(text)
+                .filter(|m| m.start() != m.end())
+                .map(|m| (m.start(), m.end()))
+                .collect()
+        };
+        self.matches = new_matches;
 
         if self.matches.is_empty() {
             self.failing = true;
@@ -141,16 +165,19 @@ pub struct QueryReplaceState {
     pub replacement: String,
     pub current: Option<(usize, usize)>,
     pub replaced_count: usize,
+    regex: Option<Regex>,
 }
 
 impl QueryReplaceState {
     pub fn new(is_regex: bool, pattern: String, replacement: String) -> Self {
+        let regex = build_regex(&pattern, is_regex);
         Self {
             is_regex,
             pattern,
             replacement,
             current: None,
             replaced_count: 0,
+            regex,
         }
     }
 
@@ -162,12 +189,14 @@ impl QueryReplaceState {
     }
 
     pub fn find_next(&mut self, text: &str, from: usize) -> Option<(usize, usize)> {
-        let re = build_regex(&self.pattern, self.is_regex)?;
+        let re = self.regex.as_ref()?;
         let mut from = from.min(text.len());
         while from > 0 && !text.is_char_boundary(from) {
             from -= 1;
         }
-        let found = re.find(&text[from..]).map(|m| (from + m.start(), from + m.end()));
+        let found = re
+            .find(&text[from..])
+            .map(|m| (from + m.start(), from + m.end()));
         self.current = found;
         found
     }
@@ -176,10 +205,36 @@ impl QueryReplaceState {
         if !self.is_regex {
             return self.replacement.clone();
         }
-        if let Some(re) = build_regex(&self.pattern, true) {
+        if let Some(re) = &self.regex {
             re.replace(matched, self.replacement.as_str()).into_owned()
         } else {
             self.replacement.clone()
+        }
+    }
+
+    /// Replace every remaining match from `start` to the end of `text` in a
+    /// single pass. Returns the replacement suffix and the number of matches.
+    pub fn replace_all_from(&self, text: &str, start: usize) -> Option<(String, usize)> {
+        let re = self.regex.as_ref()?;
+        let mut start = start.min(text.len());
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        let rest = &text[start..];
+        let count = re.find_iter(rest).count();
+        if self.is_regex {
+            let replaced = re.replace_all(rest, self.replacement.as_str());
+            Some((replaced.into_owned(), count))
+        } else {
+            let mut out = String::with_capacity(rest.len());
+            let mut last = 0usize;
+            for m in re.find_iter(rest) {
+                out.push_str(&rest[last..m.start()]);
+                out.push_str(&self.replacement);
+                last = m.end();
+            }
+            out.push_str(&rest[last..]);
+            Some((out, count))
         }
     }
 }

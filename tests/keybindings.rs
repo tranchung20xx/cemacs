@@ -115,15 +115,16 @@ fn ctrl_x_ctrl_semicolon_toggles_comment_on_region_lines() {
 }
 
 #[test]
-fn ctrl_x_ctrl_semicolon_reports_missing_comment_syntax() {
+fn ctrl_x_ctrl_semicolon_prompts_for_missing_comment_syntax() {
     let mut ed = Editor::new(80, 24);
     ed.active_buffer_mut().set_content("plain");
     press_ctrl_x_semicolon(&mut ed);
-    assert_eq!(ed.active_buffer().text.to_string(), "plain");
     assert_eq!(
-        ed.echo_msg.as_deref(),
-        Some("No comment syntax for this mode")
+        ed.minibuffer.as_ref().map(|m| m.mode),
+        Some(cemacs::minibuffer::MinibufferMode::CommentPrefix)
     );
+    ed.handle_key(KeyStroke::ctrl('g'));
+    assert_eq!(ed.active_buffer().text.to_string(), "plain");
 }
 
 fn type_keys(ed: &mut Editor, s: &str) {
@@ -215,4 +216,76 @@ fn redo_is_ignored_in_read_only_buffer() {
 fn undo_redo_command_is_named_undo_redo() {
     let spec = cemacs::keymap::command_by_name("undo-redo").unwrap();
     assert_eq!(spec.id, cemacs::keymap::CommandId::Redo);
+}
+
+#[test]
+fn describe_key_uses_mode_keymap_bindings_without_leaking() {
+    let mut ed = Editor::new(80, 24);
+    ed.active_buffer_mut().major_mode = ModeId::Dired;
+
+    // C-h k n: mode keymap resolves dired-next-line.
+    ed.handle_key(KeyStroke::ctrl('h'));
+    ed.handle_key(KeyStroke::char('k'));
+    ed.handle_key(KeyStroke::char('n'));
+    let msg = ed.echo_msg.clone().unwrap_or_default();
+    assert!(msg.contains("dired-next-line"), "unexpected message: {msg}");
+
+    // The same key is undefined in a non-dired mode.
+    ed.active_buffer_mut().major_mode = ModeId::Fundamental;
+    ed.handle_key(KeyStroke::ctrl('h'));
+    ed.handle_key(KeyStroke::char('k'));
+    ed.handle_key(KeyStroke::char('n'));
+    let msg = ed.echo_msg.clone().unwrap_or_default();
+    assert!(msg.contains("undefined"), "unexpected message: {msg}");
+}
+
+#[test]
+fn comment_dwim_prompts_for_buffer_comment_prefix_when_mode_has_none() {
+    let mut ed = Editor::new(80, 24);
+    ed.active_buffer_mut().set_content("line one\n");
+    ed.active_buffer_mut().point = 0;
+
+    press_ctrl_x_semicolon(&mut ed);
+    let mini = ed.minibuffer.as_ref().expect("comment prefix prompt");
+    assert_eq!(mini.mode, cemacs::minibuffer::MinibufferMode::CommentPrefix);
+
+    for c in "//".chars() {
+        ed.handle_key(KeyStroke::char(c));
+    }
+    ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
+
+    assert!(ed.minibuffer.is_none());
+    assert_eq!(ed.active_buffer().comment_prefix(), Some("//"));
+    assert_eq!(ed.active_buffer().text.to_string(), "// line one\n");
+
+    // A second buffer has no override and still prompts.
+    let id = ed.alloc_buffer_id();
+    let other = cemacs::buffer::Buffer::new(id, "other");
+    ed.buffers.push(other);
+    ed.switch_active_window_to_buffer(id);
+    ed.active_buffer_mut().set_content("other line\n");
+    press_ctrl_x_semicolon(&mut ed);
+    assert_eq!(
+        ed.minibuffer.as_ref().unwrap().mode,
+        cemacs::minibuffer::MinibufferMode::CommentPrefix
+    );
+    ed.handle_key(KeyStroke::ctrl('g'));
+}
+
+#[test]
+fn set_comment_prefix_command_sets_buffer_local_prefix() {
+    let mut ed = Editor::new(80, 24);
+    ed.active_buffer_mut().set_content("");
+    ed.execute_command(cemacs::keymap::CommandId::SetCommentPrefix, None);
+    assert_eq!(
+        ed.minibuffer.as_ref().unwrap().mode,
+        cemacs::minibuffer::MinibufferMode::CommentPrefix
+    );
+    for c in "#".chars() {
+        ed.handle_key(KeyStroke::char(c));
+    }
+    ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
+    assert_eq!(ed.active_buffer().comment_prefix(), Some("#"));
+    // Does not comment automatically for the explicit command.
+    assert_eq!(ed.active_buffer().text.to_string(), "");
 }

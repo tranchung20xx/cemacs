@@ -137,6 +137,8 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
                 };
             }
         }
+        CommandId::ForwardSexp => move_sexp(ed, raw_count),
+        CommandId::BackwardSexp => move_sexp(ed, -raw_count),
         CommandId::BeginningOfBuffer => {
             let buf = ed.active_buffer_mut();
             buf.set_mark(buf.point);
@@ -500,9 +502,26 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
         CommandId::CommentDwiM => {
             comment_dwim(ed);
         }
+        CommandId::SetCommentPrefix => {
+            ed.open_minibuffer(MinibufferMode::CommentPrefix, "Comment prefix: ", "");
+        }
+        CommandId::InsertSnippet => {
+            ed.open_minibuffer(MinibufferMode::InsertSnippet, "Insert snippet: ", "");
+        }
         CommandId::IndentForTab => {
             if check_ro(ed) {
                 return;
+            }
+            let can_expand = arg.is_none()
+                && raw_count == 1
+                && ed.active_buffer().active_region().is_none();
+            if can_expand {
+                let mode = ed.active_buffer().major_mode;
+                let snippets = ed.snippets.clone();
+                if crate::snippet::expand_trigger(ed.active_buffer_mut(), mode, &snippets) {
+                    ed.ensure_active_visible();
+                    return;
+                }
             }
             let buf = ed.active_buffer_mut();
             if buf.indent_tabs_mode {
@@ -767,27 +786,23 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
 
         // --- Windows ---
         CommandId::SplitWindowBelow => {
-            let new_id = ed.alloc_window_id();
-            let point = ed.active_buffer().point;
-            if ed.windows.split(ed.active_window, SplitDir::Horizontal, new_id)
-                && let Some(w) = ed.windows.find_mut(new_id)
-            {
-                w.point = point;
-            }
-            ed.layout();
+            ed.split_active_window(SplitDir::Horizontal);
         }
         CommandId::SplitWindowRight => {
-            let new_id = ed.alloc_window_id();
-            let point = ed.active_buffer().point;
-            if ed.windows.split(ed.active_window, SplitDir::Vertical, new_id)
-                && let Some(w) = ed.windows.find_mut(new_id)
-            {
-                w.point = point;
-            }
-            ed.layout();
+            ed.split_active_window(SplitDir::Vertical);
         }
         CommandId::DeleteWindow => {
+            let deleted = ed
+                .windows
+                .find(ed.active_window)
+                .map(|w| (w.buffer_id, w.point_pin, w.top_pin));
             if let Some(next_id) = ed.windows.delete(ed.active_window) {
+                if let Some((buf_id, point_pin, top_pin)) = deleted
+                    && let Some(buf) = ed.buffers.iter_mut().find(|b| b.id == buf_id)
+                {
+                    buf.release_pin(point_pin);
+                    buf.release_pin(top_pin);
+                }
                 ed.active_window = next_id;
                 ed.restore_active_point_from_window();
                 ed.note_active_buffer();
@@ -797,8 +812,27 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
             }
         }
         CommandId::DeleteOtherWindows => {
-            if let Some(mut w) = ed.windows.find(ed.active_window).cloned() {
-                w.point = ed.active_buffer().point;
+            if let Some(w) = ed.windows.find(ed.active_window).cloned() {
+                let pt = ed.active_buffer().point;
+                if let Some(buf) = ed.buffers.iter_mut().find(|b| b.id == w.buffer_id) {
+                    buf.set_pin(w.point_pin, pt);
+                }
+                let mut other_pins = Vec::new();
+                {
+                    let mut leaves = Vec::new();
+                    ed.windows.collect_leaves(&mut leaves);
+                    for leaf in leaves {
+                        if leaf.id != ed.active_window {
+                            other_pins.push((leaf.buffer_id, leaf.point_pin, leaf.top_pin));
+                        }
+                    }
+                }
+                for (buf_id, point_pin, top_pin) in other_pins {
+                    if let Some(buf) = ed.buffers.iter_mut().find(|b| b.id == buf_id) {
+                        buf.release_pin(point_pin);
+                        buf.release_pin(top_pin);
+                    }
+                }
                 ed.windows = crate::window::WindowNode::single(w);
                 ed.layout();
             }
@@ -981,6 +1015,50 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
                 "Truncate lines disabled"
             });
         }
+        CommandId::DiredNextLine => dired_move_line(ed, 1),
+        CommandId::DiredPreviousLine => dired_move_line(ed, -1),
+        CommandId::DiredUpDirectory => dired_up_directory(ed),
+        CommandId::DiredFindFile | CommandId::DiredViewFile => dired_open_current(ed),
+        CommandId::DiredDisplayFile => dired_open_other(ed),
+        CommandId::DiredMark => {
+            dired_set_mark_and_move(ed, crate::dired::EntryMark::Marked, 1);
+        }
+        CommandId::DiredUnmark => {
+            dired_set_mark_and_move(ed, crate::dired::EntryMark::None, 1);
+        }
+        CommandId::DiredBackwardUnmark => {
+            dired_set_mark_and_move(ed, crate::dired::EntryMark::None, -1);
+        }
+        CommandId::DiredFlagDelete => {
+            dired_set_mark_and_move(ed, crate::dired::EntryMark::Deleted, 1);
+        }
+        CommandId::DiredUnmarkAll => dired_unmark_all(ed),
+        CommandId::DiredToggleMarks => dired_toggle_marks(ed),
+        CommandId::DiredFlaggedDelete => dired_delete_prompt(ed, true),
+        CommandId::DiredDelete => dired_delete_prompt(ed, false),
+        CommandId::DiredRename => dired_rename_prompt(ed),
+        CommandId::DiredCopy => dired_copy_prompt(ed),
+        CommandId::DiredCreateDirectory => {
+            ed.open_minibuffer(MinibufferMode::DiredCreateDir, "Create directory: ", "");
+        }
+        CommandId::DiredChmod => dired_chmod_prompt(ed),
+        CommandId::DiredSort => dired_sort_next(ed),
+        CommandId::DiredToggleDotfiles => dired_toggle_dotfiles(ed),
+        CommandId::DiredRefresh => {
+            dired_refresh_buffer(ed);
+            ed.message("Refreshed");
+        }
+        CommandId::DiredCopyName => dired_copy_name(ed),
+        CommandId::DiredQuit => dired_quit(ed),
+        CommandId::CompilationGotoError => compilation_goto_error(ed),
+        CommandId::CompilationNextErrorInBuffer => move_to_compilation_error_in_buffer(ed, 1),
+        CommandId::CompilationPreviousErrorInBuffer => {
+            move_to_compilation_error_in_buffer(ed, -1);
+        }
+        CommandId::CompilationQuit => compilation_quit(ed),
+        CommandId::BufferListOpen => buffer_list_open(ed),
+        CommandId::BufferListKill => buffer_list_kill(ed),
+        CommandId::BufferListQuit => buffer_list_quit(ed),
         CommandId::Dired => {
             let initial = dir_with_slash(&ed.active_buffer_dir());
             ed.open_minibuffer(MinibufferMode::DiredDir, "Dired (directory): ", &initial);
@@ -1041,6 +1119,33 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
                 .unwrap_or_else(|| "cargo build".to_string());
             ed.open_minibuffer(MinibufferMode::CompileCommand, "Compile command: ", &default_cmd);
         }
+        CommandId::GrepFind => {
+            // Show the full rg invocation so flags can be edited easily; put
+            // point between the two quotes ready for a pattern.
+            let initial = crate::compile::grep_find_command("");
+            ed.open_minibuffer(MinibufferMode::GrepFind, "Grep find: ", &initial);
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.point = m.input.len().saturating_sub(1);
+            }
+        }
+        CommandId::FdFind => {
+            let dir = ed.active_buffer_dir();
+            match crate::fd::list_files(&dir) {
+                Ok(files) => {
+                    let items = files
+                        .into_iter()
+                        .map(minibuffer::CompletionCandidate::same)
+                        .collect();
+                    ed.open_minibuffer(MinibufferMode::FdFind, "Find file (fd): ", "");
+                    if let Some(m) = ed.minibuffer.as_mut() {
+                        m.source_candidates = items;
+                        m.base_dir = dir;
+                    }
+                    refresh_minibuffer_completions(ed);
+                }
+                Err(e) => ed.message(e),
+            }
+        }
         CommandId::Recompile => {
             if let Some((cmd, dir)) = ed
                 .compilation
@@ -1089,8 +1194,22 @@ fn find_file_at_point(ed: &mut Editor) {
         let offset = point.saturating_sub(line_start).min(text.len());
         (text, offset)
     };
-    let Some(target) = crate::ffap::target_at(&line_text, offset) else {
-        ed.message("No file or URL at point");
+    let token = crate::ffap::token_at(&line_text, offset)
+        .filter(|t| crate::ffap::parse_target(t).is_some());
+    let Some(token) = token else {
+        // Emacs ffap: no guess at point behaves like plain find-file.
+        let initial = dir_with_slash(&ed.active_buffer_dir());
+        ed.open_minibuffer(MinibufferMode::FindFile, "Find file: ", &initial);
+        return;
+    };
+    // Emacs ffap puts the guess in the minibuffer so it can be edited; RET
+    // accepts it and opens the target.
+    ed.open_minibuffer(MinibufferMode::FindFileAtPoint, "Find file: ", &token);
+}
+
+fn open_ffap_token(ed: &mut Editor, token: &str) {
+    let Some(target) = crate::ffap::parse_target(token) else {
+        ed.message(format!("No target: {token}"));
         return;
     };
     match target {
@@ -1107,10 +1226,7 @@ fn find_file_at_point(ed: &mut Editor) {
                 }
                 return;
             }
-            if !path.exists() {
-                ed.message(format!("No such file: {}", path.display()));
-                return;
-            }
+            // Like find-file: a nonexistent path opens as a new-file buffer.
             if let Err(e) = ed.open_file(&path) {
                 ed.message(e);
                 return;
@@ -1492,47 +1608,12 @@ fn goto_line(ed: &mut Editor, line_1based: usize) {
     buf.point = buf.text.line_start(target);
 }
 
-fn find_word_end(buf: &Buffer, mut pos: usize) -> usize {
-    let len = buf.text.len();
-    while pos < len {
-        if let Some(c) = buf.text.char_at(pos)
-            && c.is_alphanumeric()
-        {
-            break;
-        }
-        pos = buf.text.next_char_boundary(pos);
-    }
-    while pos < len {
-        if let Some(c) = buf.text.char_at(pos)
-            && !c.is_alphanumeric()
-        {
-            break;
-        }
-        pos = buf.text.next_char_boundary(pos);
-    }
-    pos
+fn find_word_end(buf: &Buffer, pos: usize) -> usize {
+    crate::buffer::word_end(&buf.text, pos)
 }
 
-fn find_word_start(buf: &Buffer, mut pos: usize) -> usize {
-    while pos > 0 {
-        let prev = buf.text.prev_char_boundary(pos);
-        if let Some(c) = buf.text.char_at(prev)
-            && c.is_alphanumeric()
-        {
-            break;
-        }
-        pos = prev;
-    }
-    while pos > 0 {
-        let prev = buf.text.prev_char_boundary(pos);
-        if let Some(c) = buf.text.char_at(prev)
-            && !c.is_alphanumeric()
-        {
-            break;
-        }
-        pos = prev;
-    }
-    pos
+fn find_word_start(buf: &Buffer, pos: usize) -> usize {
+    crate::buffer::word_start(&buf.text, pos)
 }
 
 fn find_sexp_end(buf: &Buffer, from: usize) -> usize {
@@ -1630,6 +1711,120 @@ fn find_sexp_end(buf: &Buffer, from: usize) -> usize {
     p
 }
 
+fn move_sexp(ed: &mut Editor, dir: i64) {
+    if dir == 0 {
+        return;
+    }
+    let count = dir.unsigned_abs() as usize;
+    let buf = ed.active_buffer_mut();
+    for _ in 0..count {
+        buf.point = if dir > 0 {
+            find_sexp_end(buf, buf.point)
+        } else {
+            find_sexp_start(buf, buf.point)
+        };
+    }
+}
+
+fn find_open_quote_backward(buf: &Buffer, close_pos: usize) -> Option<usize> {
+    let mut p = close_pos;
+    while p > 0 {
+        let q = buf.text.prev_char_boundary(p);
+        if buf.text.char_at(q) == Some('"') {
+            let mut backslashes = 0usize;
+            let mut k = q;
+            while k > 0 {
+                let kp = buf.text.prev_char_boundary(k);
+                if buf.text.char_at(kp) == Some('\\') {
+                    backslashes += 1;
+                    k = kp;
+                } else {
+                    break;
+                }
+            }
+            if backslashes % 2 == 0 {
+                return Some(q);
+            }
+        }
+        p = q;
+    }
+    None
+}
+
+fn find_sexp_start(buf: &Buffer, from: usize) -> usize {
+    let len = buf.text.len();
+    let mut pos = from.min(len);
+    while pos > 0 {
+        let prev = buf.text.prev_char_boundary(pos);
+        match buf.text.char_at(prev) {
+            Some(c) if c.is_whitespace() => pos = prev,
+            _ => break,
+        }
+    }
+    if pos == 0 {
+        return 0;
+    }
+    let prev = buf.text.prev_char_boundary(pos);
+    let ch = match buf.text.char_at(prev) {
+        Some(c) => c,
+        None => return prev,
+    };
+    match ch {
+        '(' | '[' | '{' => prev,
+        ')' | ']' | '}' => {
+            let (open, close) = match ch {
+                ')' => ('(', ')'),
+                ']' => ('[', ']'),
+                _ => ('{', '}'),
+            };
+            let mut depth = 0i32;
+            let mut p = pos;
+            while p > 0 {
+                let q = buf.text.prev_char_boundary(p);
+                let Some(c) = buf.text.char_at(q) else {
+                    p = q;
+                    continue;
+                };
+                if c == '"' {
+                    if let Some(open_quote) = find_open_quote_backward(buf, q) {
+                        p = open_quote;
+                        continue;
+                    }
+                    p = q;
+                    continue;
+                }
+                if c == close {
+                    depth += 1;
+                } else if c == open {
+                    depth -= 1;
+                    if depth == 0 {
+                        return q;
+                    }
+                }
+                p = q;
+            }
+            0
+        }
+        '"' => find_open_quote_backward(buf, prev).unwrap_or(prev),
+        _ => {
+            let mut p = pos;
+            while p > 0 {
+                let q = buf.text.prev_char_boundary(p);
+                match buf.text.char_at(q) {
+                    Some(c)
+                        if !c.is_whitespace()
+                            && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"') =>
+                    {
+                        p = q;
+                    }
+                    _ => break,
+                }
+            }
+            p
+        }
+    }
+}
+
 fn mark_sexp(ed: &mut Editor, count: usize) {
     let buf = ed.active_buffer_mut();
     let extend = buf.mark_active
@@ -1717,10 +1912,18 @@ fn comment_dwim(ed: &mut Editor) {
     if check_ro(ed) {
         return;
     }
-    let Some(prefix) = ed.active_buffer().major_mode.comment_prefix() else {
-        ed.message("No comment syntax for this mode");
+    let Some(prefix) = ed.active_buffer().comment_prefix().map(str::to_string) else {
+        let mut mb = minibuffer::Minibuffer::new(
+            MinibufferMode::CommentPrefix,
+            "Comment prefix: ",
+            "",
+        );
+        mb.extra = Some("comment-dwim".to_string());
+        ed.minibuffer = Some(mb);
+        refresh_minibuffer_completions(ed);
         return;
     };
+    let prefix = prefix.as_str();
     let buf = ed.active_buffer_mut();
     let (start_line, end_line) = if let Some((lo, hi)) = buf.active_region() {
         let sl = buf.text.byte_to_line(lo);
@@ -1810,11 +2013,7 @@ fn fill_paragraph(ed: &mut Editor) {
 
 fn start_isearch(ed: &mut Editor, dir: SearchDir, is_regex: bool) {
     let pt = ed.active_buffer().point;
-    let top = ed
-        .windows
-        .find(ed.active_window)
-        .map(|w| w.top_byte)
-        .unwrap_or(0);
+    let top = ed.active_window_top();
     ed.isearch = Some(ISearchState::new(dir, is_regex, pt, top));
     ed.echo_msg = None;
 }
@@ -1889,14 +2088,20 @@ pub fn handle_isearch_key(ed: &mut Editor, key: KeyStroke) {
 }
 
 fn recompute_isearch(ed: &mut Editor, advance: bool) {
-    let text = ed.active_buffer().text.to_string();
-    let cur_pt = ed.active_buffer().point;
-    let new_pt = ed
-        .isearch
-        .as_mut()
-        .and_then(|is| is.recompute(&text, cur_pt, advance));
+    let buf_id = ed.active_buffer_id();
+    let new_pt = {
+        let Editor { buffers, isearch, .. } = ed;
+        let buf = buffers.iter().find(|b| b.id == buf_id).unwrap();
+        let text = buf.text.as_cow();
+        let cur_pt = buf.point;
+        let len = buf.text.len();
+        isearch
+            .as_mut()
+            .and_then(|is| is.recompute(&text, cur_pt, advance))
+            .map(|pt| pt.min(len))
+    };
     if let Some(pt) = new_pt {
-        ed.active_buffer_mut().point = pt.min(text.len());
+        ed.active_buffer_mut().point = pt;
         ed.ensure_active_visible();
     }
 }
@@ -1924,24 +2129,25 @@ pub fn handle_query_replace_key(ed: &mut Editor, key: KeyStroke) {
         }
         Key::Char('!') => {
             let mut total = qr.replaced_count;
-            let mut pos = s;
-            while let Some((ms, me)) = {
-                let text = ed.active_buffer().text.to_string();
-                let mut tmp = qr.clone();
-                tmp.find_next(&text, pos)
-            } {
-                let matched = ed.active_buffer().text.slice_to_string(ms, me);
-                let repl = qr.expand_replacement(&matched);
+            let buf_id = ed.active_buffer_id();
+            let old_len = ed.active_buffer().text.len();
+            let replacement = {
+                let Editor { buffers, .. } = ed;
+                let buf = buffers.iter().find(|b| b.id == buf_id).unwrap();
+                let text = buf.text.as_cow();
+                qr.replace_all_from(&text, s)
+            };
+            if let Some((new_suffix, count)) = replacement
+                && count > 0
+            {
+                let start = s.min(old_len);
                 let buf = ed.active_buffer_mut();
-                buf.delete(ms, me);
-                buf.insert(ms, &repl, false);
-                buf.point = ms + repl.len();
-                pos = if repl.is_empty() {
-                    buf.text.next_char_boundary(ms)
-                } else {
-                    ms + repl.len()
-                };
-                total += 1;
+                buf.undo.break_undo_chain();
+                buf.undo.push_boundary();
+                buf.delete(start, old_len);
+                buf.insert(start, &new_suffix, false);
+                buf.point = start + new_suffix.len();
+                total += count;
             }
             ed.query_replace = None;
             ed.ensure_active_visible();
@@ -1978,11 +2184,15 @@ fn apply_qr_once(ed: &mut Editor, s: usize, e: usize, qr: &QueryReplaceState) ->
 }
 
 fn advance_qr(ed: &mut Editor, from: usize) {
-    let text = ed.active_buffer().text.to_string();
-    let found = ed
-        .query_replace
-        .as_mut()
-        .and_then(|q| q.find_next(&text, from));
+    let buf_id = ed.active_buffer_id();
+    let found = {
+        let Editor { buffers, query_replace, .. } = ed;
+        let buf = buffers.iter().find(|b| b.id == buf_id).unwrap();
+        let text = buf.text.as_cow();
+        query_replace
+            .as_mut()
+            .and_then(|q| q.find_next(&text, from))
+    };
     if let Some((_, e)) = found {
         ed.active_buffer_mut().point = e;
         ed.ensure_active_visible();
@@ -2005,6 +2215,7 @@ pub fn refresh_minibuffer_completions(ed: &mut Editor) {
             &val,
             &base_dir,
             m.includes_current_dir_candidate(),
+            true,
         ),
         MinibufferMode::SwitchBuffer => {
             let active_id = ed.active_buffer_id();
@@ -2038,11 +2249,45 @@ pub fn refresh_minibuffer_completions(ed: &mut Editor) {
                 .collect();
             minibuffer::flex_filter(&val, items)
         }
-        MinibufferMode::ExecuteExtended | MinibufferMode::DescribeCommand => {
+        MinibufferMode::ExecuteExtended => {
+            let mut items: Vec<minibuffer::CompletionCandidate> = Vec::new();
+            // Most recently used M-x commands first, then the full command
+            // list (deduplicated) so history behaves like Emacs M-x + fido.
+            for h in ed.history.get(MinibufferMode::ExecuteExtended).iter().rev() {
+                if !items.iter().any(|c: &minibuffer::CompletionCandidate| c.value == *h) {
+                    items.push(minibuffer::CompletionCandidate::same(h.clone()));
+                }
+            }
+            for c in ALL_COMMANDS {
+                if !items.iter().any(|it| it.value == c.name) {
+                    items.push(minibuffer::CompletionCandidate::same(c.name));
+                }
+            }
+            minibuffer::flex_filter(&val, items)
+        }
+        MinibufferMode::DescribeCommand => {
             let items: Vec<minibuffer::CompletionCandidate> = ALL_COMMANDS
                 .iter()
                 .map(|c| minibuffer::CompletionCandidate::same(c.name))
                 .collect();
+            minibuffer::flex_filter(&val, items)
+        }
+        MinibufferMode::InsertSnippet => {
+            let mode = ed.active_buffer().major_mode;
+            let items: Vec<minibuffer::CompletionCandidate> = ed
+                .snippets
+                .available(mode)
+                .into_iter()
+                .map(|s| minibuffer::CompletionCandidate::same(s.trigger))
+                .collect();
+            minibuffer::flex_filter(&val, items)
+        }
+        MinibufferMode::FdFind => {
+            let items = ed
+                .minibuffer
+                .as_ref()
+                .map(|m| m.source_candidates.clone())
+                .unwrap_or_default();
             minibuffer::flex_filter(&val, items)
         }
         MinibufferMode::SelectTheme => {
@@ -2065,7 +2310,9 @@ pub fn refresh_minibuffer_completions(ed: &mut Editor) {
         MinibufferMode::GotoLine
         | MinibufferMode::DiredChmod
         | MinibufferMode::QueryReplaceSearch
-        | MinibufferMode::QueryReplaceWith => {
+        | MinibufferMode::QueryReplaceWith
+        | MinibufferMode::FindFileAtPoint
+        | MinibufferMode::CommentPrefix => {
             let items: Vec<minibuffer::CompletionCandidate> = ed
                 .history
                 .get(mode)
@@ -2167,7 +2414,9 @@ pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
                 m.end_of_line();
             }
         }
-        k if k == KeyStroke::ctrl('b') || k.code == Key::Left => {
+        k if k == KeyStroke::ctrl('b')
+            || (k.code == Key::Left && !k.ctrl && !k.meta) =>
+        {
             if let Some(m) = ed.minibuffer.as_mut() {
                 if m.point == 0 {
                     m.rotate_prev();
@@ -2176,7 +2425,9 @@ pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
                 }
             }
         }
-        k if k == KeyStroke::ctrl('f') || k.code == Key::Right => {
+        k if k == KeyStroke::ctrl('f')
+            || (k.code == Key::Right && !k.ctrl && !k.meta) =>
+        {
             if let Some(m) = ed.minibuffer.as_mut() {
                 if m.point == m.input.len() {
                     m.rotate_next();
@@ -2185,18 +2436,68 @@ pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
                 }
             }
         }
-        k if k == KeyStroke::ctrl('k') => {
+        k if k == KeyStroke::meta('b')
+            || (k.code == Key::Left && k.ctrl && !k.meta) =>
+        {
             if let Some(m) = ed.minibuffer.as_mut() {
-                m.kill_to_end();
+                m.backward_word();
+            }
+        }
+        k if k == KeyStroke::meta('f')
+            || (k.code == Key::Right && k.ctrl && !k.meta) =>
+        {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.forward_word();
+            }
+        }
+        k if k == KeyStroke::meta('<') => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.beginning_of_line();
+            }
+        }
+        k if k == KeyStroke::meta('>') => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                m.end_of_line();
+            }
+        }
+        k if k == KeyStroke::ctrl('k') => {
+            let killed = ed
+                .minibuffer
+                .as_mut()
+                .map(|m| m.kill_to_end())
+                .unwrap_or_default();
+            if !killed.is_empty() {
+                ed.kill_ring.push(killed, false, false);
                 dirty = true;
             }
         }
-        k if k == KeyStroke::new(false, true, false, Key::Backspace) => {
+        k if k == KeyStroke::meta('d') => {
+            let killed = ed
+                .minibuffer
+                .as_mut()
+                .map(|m| m.kill_word())
+                .unwrap_or_default();
+            if !killed.is_empty() {
+                ed.kill_ring.push(killed, false, false);
+                dirty = true;
+            }
+        }
+        k if k.code == Key::Backspace && (k.meta || k.ctrl) => {
+            let mut updir = false;
             if let Some(m) = ed.minibuffer.as_mut() {
                 if m.mode.is_path_mode() && m.backward_updir() {
+                    updir = true;
                     dirty = true;
-                } else {
-                    m.backward_kill_word();
+                }
+            }
+            if !updir {
+                let killed = ed
+                    .minibuffer
+                    .as_mut()
+                    .map(|m| m.backward_kill_word())
+                    .unwrap_or_default();
+                if !killed.is_empty() {
+                    ed.kill_ring.push(killed, false, false);
                     dirty = true;
                 }
             }
@@ -2261,6 +2562,12 @@ fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Op
             if let Err(e) = ed.open_file(&path) {
                 ed.message(e);
             }
+        }
+        MinibufferMode::FindFileAtPoint => {
+            if val.trim().is_empty() {
+                return;
+            }
+            open_ffap_token(ed, val.trim());
         }
         MinibufferMode::WriteFile => {
             if val.is_empty() {
@@ -2468,10 +2775,15 @@ fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Op
                 return;
             };
             let targets = dired_target_entries(ed, flagged_only);
+            let trash_override = ed.trash_dir_override.clone();
             let mut deleted = 0usize;
             for (name, is_dir) in targets {
                 let p = dir.join(&name);
-                if let Err(e) = crate::dired::remove_entry(&p, is_dir) {
+                if let Err(e) = crate::dired::remove_entry_trash(
+                    &p,
+                    is_dir,
+                    trash_override.as_deref(),
+                ) {
                     ed.message(format!("Delete {name} failed: {e}"));
                     dired_refresh_buffer(ed);
                     return;
@@ -2488,6 +2800,51 @@ fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Op
             }
             let dir = ed.active_buffer_dir();
             start_compilation(ed, cmd, &dir);
+        }
+        MinibufferMode::GrepFind => {
+            let cmd = val.trim();
+            if cmd.is_empty() {
+                return;
+            }
+            let dir = ed.active_buffer_dir();
+            start_grep(ed, cmd, &dir);
+        }
+        MinibufferMode::CommentPrefix => {
+            let prefix = val.trim().to_string();
+            if prefix.is_empty() {
+                ed.message("Comment prefix unchanged");
+                return;
+            }
+            ed.active_buffer_mut().comment_prefix = Some(prefix.clone());
+            ed.message(format!("Comment prefix set to {prefix}"));
+            if extra.as_deref() == Some("comment-dwim") {
+                comment_dwim(ed);
+            }
+        }
+        MinibufferMode::InsertSnippet => {
+            let trigger = val.trim();
+            if trigger.is_empty() {
+                return;
+            }
+            let mode = ed.active_buffer().major_mode;
+            let Some(body) = ed.snippets.find(mode, trigger).map(|s| s.body.clone()) else {
+                ed.message(format!("No snippet: {trigger}"));
+                return;
+            };
+            if crate::snippet::insert_body(ed.active_buffer_mut(), &body) {
+                ed.ensure_active_visible();
+            } else {
+                ed.message("Buffer is read-only");
+            }
+        }
+        MinibufferMode::FdFind => {
+            if val.is_empty() {
+                return;
+            }
+            let path = minibuffer::resolve_against(&ed.active_buffer_dir(), val);
+            if let Err(e) = ed.open_file(&path) {
+                ed.message(e);
+            }
         }
     }
 }
@@ -2523,13 +2880,26 @@ fn force_kill_buffer(ed: &mut Editor, name: &str) {
         ed.buffers.push(Buffer::new(id, "*scratch*"));
     }
     let fallback_id = ed.buffers[0].id;
-    let mut leaves = Vec::new();
-    ed.windows.collect_leaves_mut(&mut leaves);
-    for w in leaves {
-        if w.buffer_id == dead_id {
+    let mut dead_windows = Vec::new();
+    {
+        let mut leaves = Vec::new();
+        ed.windows.collect_leaves(&mut leaves);
+        for w in leaves {
+            if w.buffer_id == dead_id {
+                dead_windows.push(w.id);
+            }
+        }
+    }
+    for wid in dead_windows {
+        let Some(fallback) = ed.buffers.iter_mut().find(|b| b.id == fallback_id) else {
+            continue;
+        };
+        let point_pin = fallback.alloc_pin(0);
+        let top_pin = fallback.alloc_pin(0);
+        if let Some(w) = ed.windows.find_mut(wid) {
             w.buffer_id = fallback_id;
-            w.point = 0;
-            w.top_byte = 0;
+            w.point_pin = point_pin;
+            w.top_pin = top_pin;
         }
     }
     if active_was_dead {
@@ -2553,43 +2923,40 @@ fn buffer_name_at_line(ed: &mut Editor, line_idx: usize) -> Option<String> {
         .map(|b| b.name.clone())
 }
 
-pub fn handle_buffer_list_key(ed: &mut Editor, key: KeyStroke) {
-    match key.code {
-        Key::Char('q') => {
-            if let Some(id) = ed
-                .buffers
-                .iter()
-                .find(|b| b.major_mode != ModeId::BufferList)
-                .map(|b| b.id)
-            {
-                ed.switch_active_window_to_buffer(id);
-            }
-        }
-        Key::Enter => {
-            let line_idx = {
-                let buf = ed.active_buffer_mut();
-                buf.text.byte_to_line(buf.point)
-            };
-            if line_idx >= 2
-                && let Some(name) = buffer_name_at_line(ed, line_idx)
-                && let Some(id) = ed.buffers.iter().find(|b| b.name == name).map(|b| b.id)
-            {
-                ed.switch_active_window_to_buffer(id);
-            }
-        }
-        Key::Char('k') => {
-            let line_idx = {
-                let buf = ed.active_buffer_mut();
-                buf.text.byte_to_line(buf.point)
-            };
-            if line_idx >= 2
-                && let Some(owned) = buffer_name_at_line(ed, line_idx)
-            {
-                kill_buffer_by_name(ed, &owned);
-                execute(ed, CommandId::ListBuffers, None);
-            }
-        }
-        _ => {}
+fn buffer_list_quit(ed: &mut Editor) {
+    if let Some(id) = ed
+        .buffers
+        .iter()
+        .find(|b| b.major_mode != ModeId::BufferList)
+        .map(|b| b.id)
+    {
+        ed.switch_active_window_to_buffer(id);
+    }
+}
+
+fn buffer_list_open(ed: &mut Editor) {
+    let line_idx = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line(buf.point)
+    };
+    if line_idx >= 2
+        && let Some(name) = buffer_name_at_line(ed, line_idx)
+        && let Some(id) = ed.buffers.iter().find(|b| b.name == name).map(|b| b.id)
+    {
+        ed.switch_active_window_to_buffer(id);
+    }
+}
+
+fn buffer_list_kill(ed: &mut Editor) {
+    let line_idx = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line(buf.point)
+    };
+    if line_idx >= 2
+        && let Some(owned) = buffer_name_at_line(ed, line_idx)
+    {
+        kill_buffer_by_name(ed, &owned);
+        execute(ed, CommandId::ListBuffers, None);
     }
 }
 
@@ -2754,6 +3121,22 @@ fn dired_target_entries(ed: &mut Editor, flagged_only: bool) -> Vec<(String, boo
     }
 }
 
+fn dired_replace_mark_char(
+    buf: &mut Buffer,
+    line: usize,
+    mark: crate::dired::EntryMark,
+) {
+    let (start, end) = buf.text.line_range(line);
+    if start >= end {
+        return;
+    }
+    let new_mark = mark.as_char().to_string();
+    if buf.text.slice_to_string(start, start + 1) == new_mark {
+        return;
+    }
+    buf.replace_in_place(start, start + 1, &new_mark);
+}
+
 fn dired_set_mark_and_move(ed: &mut Editor, mark: crate::dired::EntryMark, delta: isize) {
     let line = {
         let buf = ed.active_buffer_mut();
@@ -2774,28 +3157,22 @@ fn dired_set_mark_and_move(ed: &mut Editor, mark: crate::dired::EntryMark, delta
         ed.message("Cannot mark . or ..");
         return;
     }
-    let updated_text = {
+    {
         let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
             return;
         };
-        if let Some(entry) = dired.entry_at_line_mut(target_line) {
-            entry.mark = mark;
-            Some(dired.render_text())
-        } else {
-            None
-        }
-    };
-    if let Some(text) = updated_text {
-        let buf = ed.active_buffer_mut();
-        buf.read_only = false;
-        buf.set_content(&text);
-        buf.read_only = true;
-        let max_line = buf.text.line_count().saturating_sub(1);
-        let next_line = (line as isize + delta)
-            .clamp(crate::dired::HEADER_LINES as isize, max_line as isize) as usize;
-        move_to_dired_filename(buf, next_line);
-        ed.ensure_active_visible();
+        let Some(entry) = dired.entry_at_line_mut(target_line) else {
+            return;
+        };
+        entry.mark = mark;
     }
+    let buf = ed.active_buffer_mut();
+    dired_replace_mark_char(buf, target_line, mark);
+    let max_line = buf.text.line_count().saturating_sub(1);
+    let next_line = (line as isize + delta)
+        .clamp(crate::dired::HEADER_LINES as isize, max_line as isize) as usize;
+    move_to_dired_filename(buf, next_line);
+    ed.ensure_active_visible();
 }
 
 /// Directory of the next dired window (cyclically after the active window),
@@ -2881,269 +3258,223 @@ fn dired_do_rename_or_copy(ed: &mut Editor, target_input: &str, is_copy: bool) {
     ));
 }
 
-pub fn handle_dired_key(ed: &mut Editor, key: KeyStroke) -> bool {
-    if key.ctrl || key.meta {
-        return false;
+fn dired_move_line(ed: &mut Editor, delta: isize) {
+    move_vertical(ed, delta);
+    snap_dired_point_to_filename(ed);
+    ed.ensure_active_visible();
+}
+
+fn dired_up_directory(ed: &mut Editor) {
+    if let Some(parent) = ed
+        .active_buffer()
+        .dired
+        .as_ref()
+        .and_then(|d| d.dir.parent())
+        .map(|p| p.to_path_buf())
+        && let Err(e) = ed.open_directory(&parent)
+    {
+        ed.message(e);
     }
-    match key.code {
-        Key::Char('n') | Key::Char(' ') => {
-            move_vertical(ed, 1);
-            snap_dired_point_to_filename(ed);
-            ed.ensure_active_visible();
-            true
+}
+
+fn dired_open_current(ed: &mut Editor) {
+    if let Some((_, is_dir, path)) = dired_current_entry(ed) {
+        let res = if is_dir {
+            ed.open_directory(&path)
+        } else {
+            ed.open_file(&path)
+        };
+        if let Err(e) = res {
+            ed.message(e);
         }
-        Key::Char('p') => {
-            move_vertical(ed, -1);
-            snap_dired_point_to_filename(ed);
-            ed.ensure_active_visible();
-            true
+    }
+}
+
+fn dired_open_other(ed: &mut Editor) {
+    if let Some((_, is_dir, path)) = dired_current_entry(ed) {
+        let mut ids = Vec::new();
+        ed.windows.collect_ids(&mut ids);
+        if ids.len() == 1 {
+            execute(ed, CommandId::SplitWindowRight, None);
         }
-        Key::Char('^') => {
-            if let Some(parent) = ed
-                .active_buffer()
-                .dired
-                .as_ref()
-                .and_then(|d| d.dir.parent())
-                .map(|p| p.to_path_buf())
-            {
-                if let Err(e) = ed.open_directory(&parent) {
-                    ed.message(e);
-                }
-            }
-            true
+        execute(ed, CommandId::OtherWindow, None);
+        let res = if is_dir {
+            ed.open_directory(&path)
+        } else {
+            ed.open_file(&path)
+        };
+        if let Err(e) = res {
+            ed.message(e);
         }
-        Key::Enter | Key::Char('f') | Key::Char('e') => {
-            if let Some((_, is_dir, path)) = dired_current_entry(ed) {
-                let res = if is_dir {
-                    ed.open_directory(&path)
+    }
+}
+
+fn dired_unmark_all(ed: &mut Editor) {
+    let changes: Vec<(usize, crate::dired::EntryMark)> = {
+        let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+            return;
+        };
+        dired
+            .entries
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                if e.mark == crate::dired::EntryMark::None {
+                    None
                 } else {
-                    ed.open_file(&path)
-                };
-                if let Err(e) = res {
-                    ed.message(e);
-                }
-            }
-            true
-        }
-        Key::Char('o') => {
-            if let Some((_, is_dir, path)) = dired_current_entry(ed) {
-                let mut ids = Vec::new();
-                ed.windows.collect_ids(&mut ids);
-                if ids.len() == 1 {
-                    execute(ed, CommandId::SplitWindowRight, None);
-                }
-                execute(ed, CommandId::OtherWindow, None);
-                let res = if is_dir {
-                    ed.open_directory(&path)
-                } else {
-                    ed.open_file(&path)
-                };
-                if let Err(e) = res {
-                    ed.message(e);
-                }
-            }
-            true
-        }
-        Key::Char('v') => {
-            if let Some((_, is_dir, path)) = dired_current_entry(ed) {
-                let res = if is_dir {
-                    ed.open_directory(&path)
-                } else {
-                    ed.open_file(&path)
-                };
-                if let Err(e) = res {
-                    ed.message(e);
-                }
-            }
-            true
-        }
-        Key::Char('m') => {
-            dired_set_mark_and_move(ed, crate::dired::EntryMark::Marked, 1);
-            true
-        }
-        Key::Char('u') => {
-            dired_set_mark_and_move(ed, crate::dired::EntryMark::None, 1);
-            true
-        }
-        Key::Backspace => {
-            dired_set_mark_and_move(ed, crate::dired::EntryMark::None, -1);
-            true
-        }
-        Key::Char('d') => {
-            dired_set_mark_and_move(ed, crate::dired::EntryMark::Deleted, 1);
-            true
-        }
-        Key::Char('U') => {
-            let text = {
-                let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
-                    return true;
-                };
-                for e in &mut dired.entries {
                     e.mark = crate::dired::EntryMark::None;
+                    Some((crate::dired::HEADER_LINES + idx, e.mark))
                 }
-                dired.render_text()
-            };
-            let pt = ed.active_buffer().point;
-            let buf = ed.active_buffer_mut();
-            buf.read_only = false;
-            buf.set_content(&text);
-            buf.read_only = true;
-            buf.point = pt.min(buf.text.len());
-            ed.message("All marks removed");
-            true
-        }
-        Key::Char('t') => {
-            let text = {
-                let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
-                    return true;
+            })
+            .collect()
+    };
+    let buf = ed.active_buffer_mut();
+    for (line, mark) in changes {
+        dired_replace_mark_char(buf, line, mark);
+    }
+    ed.message("All marks removed");
+}
+
+fn dired_toggle_marks(ed: &mut Editor) {
+    let changes: Vec<(usize, crate::dired::EntryMark)> = {
+        let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+            return;
+        };
+        dired
+            .entries
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                let new_mark = match e.mark {
+                    crate::dired::EntryMark::Marked => crate::dired::EntryMark::None,
+                    crate::dired::EntryMark::None => crate::dired::EntryMark::Marked,
+                    crate::dired::EntryMark::Deleted => crate::dired::EntryMark::Deleted,
                 };
-                for e in &mut dired.entries {
-                    e.mark = match e.mark {
-                        crate::dired::EntryMark::Marked => crate::dired::EntryMark::None,
-                        crate::dired::EntryMark::None => crate::dired::EntryMark::Marked,
-                        crate::dired::EntryMark::Deleted => crate::dired::EntryMark::Deleted,
-                    };
+                if new_mark == e.mark {
+                    None
+                } else {
+                    e.mark = new_mark;
+                    Some((crate::dired::HEADER_LINES + idx, new_mark))
                 }
-                dired.render_text()
-            };
-            let pt = ed.active_buffer().point;
-            let buf = ed.active_buffer_mut();
-            buf.read_only = false;
-            buf.set_content(&text);
-            buf.read_only = true;
-            buf.point = pt.min(buf.text.len());
-            true
+            })
+            .collect()
+    };
+    let buf = ed.active_buffer_mut();
+    for (line, mark) in changes {
+        dired_replace_mark_char(buf, line, mark);
+    }
+}
+
+fn dired_delete_prompt(ed: &mut Editor, flagged: bool) {
+    let targets = dired_target_entries(ed, flagged);
+    if targets.is_empty() {
+        if flagged {
+            ed.message("No files flagged for deletion");
+        } else {
+            ed.message("No file on this line");
         }
-        Key::Char('x') => {
-            let targets = dired_target_entries(ed, true);
-            if targets.is_empty() {
-                ed.message("No files flagged for deletion");
-            } else {
-                let mut mb = crate::minibuffer::Minibuffer::new(
-                    MinibufferMode::DiredDeleteConfirm,
-                    format!("Delete {} flagged item(s)? (yes/no) ", targets.len()),
-                    "",
-                );
-                mb.extra = Some("flagged".to_string());
-                ed.minibuffer = Some(mb);
-                refresh_minibuffer_completions(ed);
-            }
-            true
-        }
-        Key::Char('D') => {
-            let targets = dired_target_entries(ed, false);
-            if targets.is_empty() {
-                ed.message("No file on this line");
-            } else {
-                let mut mb = crate::minibuffer::Minibuffer::new(
-                    MinibufferMode::DiredDeleteConfirm,
-                    format!("Delete {} item(s)? (yes/no) ", targets.len()),
-                    "",
-                );
-                mb.extra = Some("marked".to_string());
-                ed.minibuffer = Some(mb);
-                refresh_minibuffer_completions(ed);
-            }
-            true
-        }
-        Key::Char('R') => {
-            let targets = dired_target_entries(ed, false);
-            if targets.is_empty() {
-                ed.message("No file on this line");
-            } else {
-                let prompt = if targets.len() == 1 {
-                    format!("Rename {} to: ", targets[0].0)
-                } else {
-                    format!("Rename {} marked items to dir: ", targets.len())
-                };
-                let initial = dired_dwim_initial_input(ed);
-                ed.open_minibuffer(MinibufferMode::DiredRename, prompt, &initial);
-            }
-            true
-        }
-        Key::Char('C') => {
-            let targets = dired_target_entries(ed, false);
-            if targets.is_empty() {
-                ed.message("No file on this line");
-            } else {
-                let prompt = if targets.len() == 1 {
-                    format!("Copy {} to: ", targets[0].0)
-                } else {
-                    format!("Copy {} marked items to dir: ", targets.len())
-                };
-                let initial = dired_dwim_initial_input(ed);
-                ed.open_minibuffer(MinibufferMode::DiredCopy, prompt, &initial);
-            }
-            true
-        }
-        Key::Char('+') => {
-            ed.open_minibuffer(MinibufferMode::DiredCreateDir, "Create directory: ", "");
-            true
-        }
-        Key::Char('M') => {
-            let targets = dired_target_entries(ed, false);
-            if targets.is_empty() {
-                ed.message("No file on this line");
-            } else {
-                ed.open_minibuffer(MinibufferMode::DiredChmod, "Change mode (octal): ", "");
-            }
-            true
-        }
-        Key::Char('s') => {
-            let label = {
-                let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
-                    return true;
-                };
-                dired.sort_by = dired.sort_by.next();
-                dired.sort_by.label()
-            };
-            dired_refresh_buffer(ed);
-            ed.message(format!("Sorted by {label}"));
-            true
-        }
-        Key::Char('.') => {
-            let showing = {
-                let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
-                    return true;
-                };
-                dired.show_dotfiles = !dired.show_dotfiles;
-                dired.show_dotfiles
-            };
-            dired_refresh_buffer(ed);
-            ed.message(if showing {
-                "Showing dotfiles"
-            } else {
-                "Hiding dotfiles"
-            });
-            true
-        }
-        Key::Char('g') => {
-            dired_refresh_buffer(ed);
-            ed.message("Refreshed");
-            true
-        }
-        Key::Char('w') => {
-            let targets = dired_target_entries(ed, false);
-            if !targets.is_empty() {
-                let names: Vec<String> = targets.into_iter().map(|(n, _)| n).collect();
-                let joined = names.join(" ");
-                ed.push_kill(joined.clone(), false, false);
-                ed.message(joined);
-            }
-            true
-        }
-        Key::Char('q') => {
-            if let Some(id) = ed
-                .buffers
-                .iter()
-                .find(|b| b.major_mode != ModeId::Dired && b.major_mode != ModeId::Wdired)
-                .map(|b| b.id)
-            {
-                ed.switch_active_window_to_buffer(id);
-            }
-            true
-        }
-        _ => false,
+        return;
+    }
+    let prompt = if flagged {
+        format!("Delete {} flagged item(s)? (yes/no) ", targets.len())
+    } else {
+        format!("Delete {} item(s)? (yes/no) ", targets.len())
+    };
+    let mut mb = crate::minibuffer::Minibuffer::new(
+        MinibufferMode::DiredDeleteConfirm,
+        prompt,
+        "",
+    );
+    mb.extra = Some(if flagged { "flagged" } else { "marked" }.to_string());
+    ed.minibuffer = Some(mb);
+    refresh_minibuffer_completions(ed);
+}
+
+fn dired_rename_prompt(ed: &mut Editor) {
+    let targets = dired_target_entries(ed, false);
+    if targets.is_empty() {
+        ed.message("No file on this line");
+        return;
+    }
+    let prompt = if targets.len() == 1 {
+        format!("Rename {} to: ", targets[0].0)
+    } else {
+        format!("Rename {} marked items to dir: ", targets.len())
+    };
+    let initial = dired_dwim_initial_input(ed);
+    ed.open_minibuffer(MinibufferMode::DiredRename, prompt, &initial);
+}
+
+fn dired_copy_prompt(ed: &mut Editor) {
+    let targets = dired_target_entries(ed, false);
+    if targets.is_empty() {
+        ed.message("No file on this line");
+        return;
+    }
+    let prompt = if targets.len() == 1 {
+        format!("Copy {} to: ", targets[0].0)
+    } else {
+        format!("Copy {} marked items to dir: ", targets.len())
+    };
+    let initial = dired_dwim_initial_input(ed);
+    ed.open_minibuffer(MinibufferMode::DiredCopy, prompt, &initial);
+}
+
+fn dired_chmod_prompt(ed: &mut Editor) {
+    let targets = dired_target_entries(ed, false);
+    if targets.is_empty() {
+        ed.message("No file on this line");
+        return;
+    }
+    ed.open_minibuffer(MinibufferMode::DiredChmod, "Change mode (octal): ", "");
+}
+
+fn dired_sort_next(ed: &mut Editor) {
+    let label = {
+        let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+            return;
+        };
+        dired.sort_by = dired.sort_by.next();
+        dired.sort_by.label()
+    };
+    dired_refresh_buffer(ed);
+    ed.message(format!("Sorted by {label}"));
+}
+
+fn dired_toggle_dotfiles(ed: &mut Editor) {
+    let showing = {
+        let Some(dired) = ed.active_buffer_mut().dired.as_mut() else {
+            return;
+        };
+        dired.show_dotfiles = !dired.show_dotfiles;
+        dired.show_dotfiles
+    };
+    dired_refresh_buffer(ed);
+    ed.message(if showing {
+        "Showing dotfiles"
+    } else {
+        "Hiding dotfiles"
+    });
+}
+
+fn dired_copy_name(ed: &mut Editor) {
+    let targets = dired_target_entries(ed, false);
+    if !targets.is_empty() {
+        let names: Vec<String> = targets.into_iter().map(|(n, _)| n).collect();
+        let joined = names.join(" ");
+        ed.push_kill(joined.clone(), false, false);
+        ed.message(joined);
+    }
+}
+
+fn dired_quit(ed: &mut Editor) {
+    if let Some(id) = ed
+        .buffers
+        .iter()
+        .find(|b| b.major_mode != ModeId::Dired && b.major_mode != ModeId::Wdired)
+        .map(|b| b.id)
+    {
+        ed.switch_active_window_to_buffer(id);
     }
 }
 
@@ -3221,26 +3552,48 @@ fn abort_wdired(ed: &mut Editor) {
 // --- Compilation Mode ---
 
 pub fn start_compilation(ed: &mut Editor, command: &str, dir: &Path) {
+    start_compilation_with(ed, command, dir, crate::compile::CompilationKind::Compile);
+}
+
+pub fn start_grep(ed: &mut Editor, command: &str, dir: &Path) {
+    start_compilation_with(ed, command, dir, crate::compile::CompilationKind::Grep);
+}
+
+fn start_compilation_with(
+    ed: &mut Editor,
+    command: &str,
+    dir: &Path,
+    kind: crate::compile::CompilationKind,
+) {
     if let Some(old) = ed.compilation.as_mut()
         && let Some(proc) = old.proc.take()
     {
         proc.kill();
     }
 
+    let started = match kind {
+        crate::compile::CompilationKind::Compile => "Compilation started",
+        crate::compile::CompilationKind::Grep => "Grep started",
+    };
     let header = format!(
-        "-*- mode: compilation; default-directory: \"{}\" -*-\nCompilation started: {command}\n\n",
+        "-*- mode: compilation; default-directory: \"{}\" -*-\n{started}: {command}\n\n",
         dir.display()
     );
     let buf_id = ed.get_or_create_special_buffer("*compilation*", ModeId::Compilation, &header);
     ed.switch_active_window_to_buffer(buf_id);
 
     let mut state = crate::compile::CompilationState::new(command.to_string(), dir.to_path_buf());
+    state.kind = kind;
     match crate::compile::spawn_compilation(command, dir) {
         Ok(proc) => {
             state.running = true;
             state.proc = Some(proc);
             ed.compilation = Some(state);
-            ed.message(format!("Compiling: {command}"));
+            let label = match kind {
+                crate::compile::CompilationKind::Compile => "Compiling",
+                crate::compile::CompilationKind::Grep => "Searching",
+            };
+            ed.message(format!("{label}: {command}"));
         }
         Err(e) => {
             ed.compilation = Some(state);
@@ -3281,8 +3634,17 @@ pub fn poll_compilation(ed: &mut Editor) -> bool {
             .map(|c| c.dir.clone())
             .unwrap_or_default();
         for l in lines {
-            let buf_line = append_compilation_line(ed, &format!("{l}\n"));
-            if let Some(err) = crate::compile::parse_diagnostic_line(&l, buf_line, &dir)
+            let (clean, spans) = match ed.compilation.as_mut() {
+                Some(comp) => crate::ansi::parse_ansi_line(&l, &mut comp.ansi_state),
+                None => (l.clone(), Vec::new()),
+            };
+            let buf_line = append_compilation_line(ed, &format!("{clean}\n"));
+            if !spans.is_empty()
+                && let Some(comp) = ed.compilation.as_mut()
+            {
+                comp.ansi_lines.insert(buf_line, spans);
+            }
+            if let Some(err) = crate::compile::parse_diagnostic_line(&clean, buf_line, &dir)
                 && let Some(comp) = ed.compilation.as_mut()
             {
                 comp.errors.push(err);
@@ -3292,15 +3654,36 @@ pub fn poll_compilation(ed: &mut Editor) -> bool {
     }
 
     if let Some(code) = finished {
+        let kind = ed
+            .compilation
+            .as_ref()
+            .map(|c| c.kind)
+            .unwrap_or(crate::compile::CompilationKind::Compile);
         if let Some(comp) = ed.compilation.as_mut() {
             comp.running = false;
             comp.exit_code = code;
             comp.proc = None;
         }
-        let status_line = match code {
-            Some(0) => "\nCompilation finished\n".to_string(),
-            Some(c) => format!("\nCompilation exited abnormally with code {c}\n"),
-            None => "\nCompilation terminated by signal\n".to_string(),
+        let status_line = match (kind, code) {
+            (crate::compile::CompilationKind::Compile, Some(0)) => {
+                "\nCompilation finished\n".to_string()
+            }
+            (crate::compile::CompilationKind::Compile, Some(c)) => {
+                format!("\nCompilation exited abnormally with code {c}\n")
+            }
+            (crate::compile::CompilationKind::Compile, None) => {
+                "\nCompilation terminated by signal\n".to_string()
+            }
+            (crate::compile::CompilationKind::Grep, Some(0)) => "\nGrep finished\n".to_string(),
+            (crate::compile::CompilationKind::Grep, Some(1)) => {
+                "\nGrep finished with no matches\n".to_string()
+            }
+            (crate::compile::CompilationKind::Grep, Some(c)) => {
+                format!("\nGrep exited abnormally with code {c}\n")
+            }
+            (crate::compile::CompilationKind::Grep, None) => {
+                "\nGrep terminated by signal\n".to_string()
+            }
         };
         append_compilation_line(ed, &status_line);
         ed.message(status_line.trim().to_string());
@@ -3413,60 +3796,35 @@ fn visit_compilation_error(ed: &mut Editor, err: &crate::compile::CompilationErr
     ed.ensure_active_visible();
 }
 
-pub fn handle_compilation_key(ed: &mut Editor, key: KeyStroke) -> bool {
-    if key.ctrl || key.meta {
-        return false;
+fn compilation_goto_error(ed: &mut Editor) {
+    let line = {
+        let buf = ed.active_buffer_mut();
+        buf.text.byte_to_line(buf.point)
+    };
+    let found = ed.compilation.as_ref().and_then(|c| {
+        c.errors
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.buf_line == line)
+            .map(|(i, e)| (i, e.clone()))
+    });
+    if let Some((idx, err)) = found {
+        if let Some(c) = ed.compilation.as_mut() {
+            c.current_error = Some(idx);
+        }
+        visit_compilation_error(ed, &err);
+    } else {
+        ed.message("No error on this line");
     }
-    match key.code {
-        Key::Enter => {
-            let line = {
-                let buf = ed.active_buffer_mut();
-                buf.text.byte_to_line(buf.point)
-            };
-            let found = ed.compilation.as_ref().and_then(|c| {
-                c.errors
-                    .iter()
-                    .enumerate()
-                    .find(|(_, e)| e.buf_line == line)
-                    .map(|(i, e)| (i, e.clone()))
-            });
-            if let Some((idx, err)) = found {
-                if let Some(c) = ed.compilation.as_mut() {
-                    c.current_error = Some(idx);
-                }
-                visit_compilation_error(ed, &err);
-            } else {
-                ed.message("No error on this line");
-            }
-            true
-        }
-        Key::Char('n') => {
-            move_to_compilation_error_in_buffer(ed, 1);
-            true
-        }
-        Key::Char('p') => {
-            move_to_compilation_error_in_buffer(ed, -1);
-            true
-        }
-        Key::Char('g') => {
-            execute(ed, CommandId::Recompile, None);
-            true
-        }
-        Key::Char('k') => {
-            execute(ed, CommandId::KillCompilation, None);
-            true
-        }
-        Key::Char('q') => {
-            if let Some(id) = ed
-                .buffers
-                .iter()
-                .find(|b| b.major_mode != ModeId::Compilation)
-                .map(|b| b.id)
-            {
-                ed.switch_active_window_to_buffer(id);
-            }
-            true
-        }
-        _ => false,
+}
+
+fn compilation_quit(ed: &mut Editor) {
+    if let Some(id) = ed
+        .buffers
+        .iter()
+        .find(|b| b.major_mode != ModeId::Compilation)
+        .map(|b| b.id)
+    {
+        ed.switch_active_window_to_buffer(id);
     }
 }

@@ -133,3 +133,30 @@ fn underline_is_emitted_and_changes_are_diffed() {
     assert!(diff.contains('a'));
     assert!(!diff.contains('b'));
 }
+
+#[test]
+fn render_into_reuses_frame_and_matches_render() {
+    let mut ed = Editor::new(20, 6);
+    ed.show_line_numbers = false;
+    {
+        let buf = ed.active_buffer_mut();
+        buf.set_content("hi");
+        buf.point = 2;
+    }
+    let mut renderer = Renderer::new(20, 6);
+    let mut frame = renderer.render(&mut ed);
+    renderer.render_into(&mut ed, &mut frame);
+    assert_eq!(frame, renderer.render(&mut ed));
+    assert_eq!(frame.cells[0].ch, 'h');
+    assert_eq!(frame.cells[1].ch, 'i');
+
+    {
+        let buf = ed.active_buffer_mut();
+        buf.set_content("yo");
+        buf.point = 2;
+    }
+    renderer.render_into(&mut ed, &mut frame);
+    assert_eq!(frame, renderer.render(&mut ed));
+    assert_eq!(frame.cells[0].ch, 'y');
+    assert_eq!(frame.cells[1].ch, 'o');
+}

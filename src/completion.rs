@@ -7,6 +7,7 @@ use crate::minibuffer::{CompletionCandidate, complete_path_fido};
 use crate::modes::ModeId;
 
 const MAX_SCAN_BYTES: usize = 2_000_000;
+const AUTO_SCAN_BYTES: usize = 64 * 1024;
 const MAX_CANDIDATES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,34 +158,58 @@ fn collect_dabbrev(
     prefix: &str,
     out: &mut Vec<CompletionCandidate>,
     seen: &mut HashSet<String>,
+    manual: bool,
 ) {
     let prefix_lower = prefix.to_lowercase();
     let active_id = ed.active_buffer_id();
     let active_point = ed.active_buffer().point;
     let mut scanned = 0usize;
-    'buffers: for id in ordered_buffer_ids(ed) {
+    let ids = ordered_buffer_ids(ed);
+    let ids_to_scan = if manual { &ids[..] } else { &ids[..ids.len().min(1)] };
+    'buffers: for &id in ids_to_scan {
         let Some(buf) = ed.buffers.iter().find(|b| b.id == id) else {
             continue;
         };
-        let remaining = MAX_SCAN_BYTES.saturating_sub(scanned);
+        let remaining = if manual {
+            MAX_SCAN_BYTES.saturating_sub(scanned)
+        } else {
+            AUTO_SCAN_BYTES
+        };
         if remaining == 0 || out.len() >= MAX_CANDIDATES {
             break;
         }
-        let text = buf.text.to_string();
-        let slice = truncate_to_char_boundary(&text, remaining);
-        scanned += slice.len();
         let is_active = id == active_id;
+        let (slice, base_offset): (String, usize) = if manual {
+            let text = buf.text.as_cow();
+            let slice = truncate_to_char_boundary(&text, remaining);
+            (slice.to_string(), 0)
+        } else {
+            // Automatic completion only needs a bounded window around point
+            // in the current buffer, not a full-buffer copy.
+            let len = buf.text.len();
+            let center = active_point.min(len);
+            let mut start = center.saturating_sub(remaining / 2);
+            while start < len && !buf.text.is_char_boundary(start) {
+                start += 1;
+            }
+            let mut end = (center.saturating_add(remaining / 2)).min(len);
+            while end > start && !buf.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            (buf.text.slice_to_string(start, end), start)
+        };
+        scanned += slice.len();
+        let active_rel = active_point.saturating_sub(base_offset);
         let mut word_start: Option<usize> = None;
         let mut consider = |word: &str, start: usize, end: usize| -> bool {
             if word.is_empty() {
                 return false;
             }
-            if is_active && start <= active_point && active_point <= end {
+            if is_active && start <= active_rel && active_rel <= end {
                 return false;
             }
-            if word.to_lowercase() == prefix_lower
-                || !word.to_lowercase().starts_with(&prefix_lower)
-            {
+            let lower = word.to_lowercase();
+            if lower == prefix_lower || !lower.starts_with(&prefix_lower) {
                 return false;
             }
             if seen.insert(word.to_string()) {
@@ -213,13 +238,15 @@ fn collect_dabbrev(
 }
 
 /// Gather completion candidates for `ctx` from the active editor state.
-pub fn candidates_for(ed: &Editor, ctx: &CompletionContext) -> Vec<CompletionCandidate> {
+/// Manual completion scans all open buffers; automatic completion scans only
+/// the active buffer around point.
+pub fn candidates_for(ed: &Editor, ctx: &CompletionContext, manual: bool) -> Vec<CompletionCandidate> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
     if ctx.path_like {
         let base_dir = ed.active_buffer_dir();
-        for cand in complete_path_fido(&ctx.prefix, &base_dir, false) {
+        for cand in complete_path_fido(&ctx.prefix, &base_dir, false, false) {
             if seen.insert(cand.value.clone()) {
                 out.push(cand);
                 if out.len() >= MAX_CANDIDATES {
@@ -238,7 +265,7 @@ pub fn candidates_for(ed: &Editor, ctx: &CompletionContext) -> Vec<CompletionCan
             }
         }
     }
-    collect_dabbrev(ed, &ctx.prefix, &mut out, &mut seen);
+    collect_dabbrev(ed, &ctx.prefix, &mut out, &mut seen, manual);
     out
 }
 
@@ -258,6 +285,7 @@ pub fn can_complete(ed: &Editor) -> bool {
             | ModeId::Rust
             | ModeId::C
             | ModeId::Go
+            | ModeId::Java
             | ModeId::Python
             | ModeId::Markdown
             | ModeId::Json
@@ -301,7 +329,7 @@ fn build_popup(
             return None;
         }
     }
-    let candidates = candidates_for(ed, &ctx);
+    let candidates = candidates_for(ed, &ctx, manual);
     if candidates.is_empty() {
         return None;
     }

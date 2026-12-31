@@ -40,6 +40,28 @@ fn flex_score_ranking() {
 }
 
 #[test]
+fn flex_score_optimal_alignment_and_boundaries() {
+    // Greedy matching picks the later boundary `a` and then fails; the valid
+    // alignment is a(0), a(3), b(5).
+    assert!(flex_score("aab", "a xa b a").is_some());
+
+    // Case-insensitive, ordered subsequence across path separators.
+    assert!(flex_score("SRCMN", "src/main.rs").is_some());
+    assert!(flex_score("f-m", "find-file-minibuffer").is_some());
+    assert!(flex_score("env", ".env").is_some());
+    assert!(flex_score("abc", "acb").is_none());
+    assert!(flex_score("aaaa", "aaa").is_none());
+
+    // Tighter contiguous alignments outrank scattered ones.
+    let tight = flex_score("abc", "abc").unwrap();
+    let loose = flex_score("abc", "a-b-c").unwrap();
+    assert!(tight > loose);
+    let earlier = flex_score("ab", "ab----").unwrap();
+    let later = flex_score("ab", "xxab--").unwrap();
+    assert!(earlier > later);
+}
+
+#[test]
 fn mx_flex_completion_and_rotation() {
     let mut ed = Editor::new(100, 30);
     assert!(ed.show_line_numbers);
@@ -201,7 +223,7 @@ fn find_file_dot_candidate_opens_current_directory_in_dired() {
     assert_eq!(dired_dir, fs::canonicalize(&dir).unwrap());
 
     // Empty/relative input yields the relative "." value.
-    let cands = cemacs::minibuffer::complete_path_fido("", &dir, true);
+    let cands = cemacs::minibuffer::complete_path_fido("", &dir, true, true);
     assert_eq!(cands[0].display, ".");
     assert_eq!(cands[0].value, ".");
 
@@ -262,6 +284,71 @@ fn dired_path_prompts_include_dot_candidate() {
             .all(|c| c.display != ".")
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn path_prompts_always_show_hidden_entries_and_flex_selects_them() {
+    let dir = temp_dir("hidden");
+    fs::write(dir.join(".hidden"), "h").unwrap();
+    fs::write(dir.join(".env"), "E=1").unwrap();
+    fs::create_dir_all(dir.join(".config")).unwrap();
+    fs::write(dir.join("visible.txt"), "v").unwrap();
+    let initial = format!("{}/", dir.display());
+
+    for mode in [
+        MinibufferMode::FindFile,
+        MinibufferMode::WriteFile,
+        MinibufferMode::InsertFile,
+        MinibufferMode::DiredDir,
+        MinibufferMode::DiredCreateDir,
+        MinibufferMode::DiredRename,
+        MinibufferMode::DiredCopy,
+    ] {
+        let mut ed = Editor::new(100, 30);
+        ed.open_minibuffer(mode, "Path: ", &initial);
+        let displays: Vec<String> = ed
+            .minibuffer
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .map(|c| c.display.clone())
+            .collect();
+        for expected in [".hidden", ".env", ".config/", "visible.txt"] {
+            assert!(
+                displays.iter().any(|d| d == expected),
+                "mode {mode:?} missing {expected}: {displays:?}"
+            );
+        }
+    }
+
+    // Typing a query without a leading dot still flex-matches a dotfile, and
+    // RET opens the selected hidden file.
+    let mut ed = Editor::new(100, 30);
+    ed.open_minibuffer(MinibufferMode::FindFile, "Find file: ", &initial);
+    type_str(&mut ed, "env");
+    assert_eq!(
+        ed.minibuffer.as_ref().unwrap().selected().unwrap().display,
+        ".env"
+    );
+    ed.handle_key(KeyStroke::new(false, false, false, Key::Tab));
+    assert!(ed.minibuffer.as_ref().unwrap().value().ends_with(".env"));
+    ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
+    assert!(ed.minibuffer.is_none());
+    assert_eq!(ed.active_buffer().name, ".env");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hidden_files_still_hidden_in_in_buffer_completion() {
+    let dir = temp_dir("hidden_completion");
+    fs::write(dir.join(".hidden"), "h").unwrap();
+    let cands = cemacs::minibuffer::complete_path_fido("", &dir, false, false);
+    assert!(cands.iter().all(|c| c.display != ".hidden"));
+    let cands = cemacs::minibuffer::complete_path_fido("", &dir, false, true);
+    assert!(cands.iter().any(|c| c.display == ".hidden"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -333,4 +420,56 @@ fn switch_buffer_candidates_use_mru_previous_first_current_last() {
         .map(|c| c.display.clone())
         .collect();
     assert_eq!(names, vec!["gamma", "alpha", "*scratch*", "beta"]);
+}
+
+#[test]
+fn minibuffer_word_movement_and_kill_yank() {
+    let mut ed = Editor::new(100, 30);
+    ed.open_minibuffer(MinibufferMode::DescribeCommand, "Describe command: ", "");
+    type_str(&mut ed, "hello world");
+    let point = |ed: &Editor| ed.minibuffer.as_ref().unwrap().point;
+    let value = |ed: &Editor| ed.minibuffer.as_ref().unwrap().value();
+
+    ed.handle_key(KeyStroke::meta('b'));
+    assert_eq!(point(&ed), 6);
+    ed.handle_key(KeyStroke::meta('b'));
+    assert_eq!(point(&ed), 0);
+    ed.handle_key(KeyStroke::meta('f'));
+    assert_eq!(point(&ed), 5);
+    ed.handle_key(KeyStroke::meta('f'));
+    assert_eq!(point(&ed), 11);
+
+    ed.handle_key(KeyStroke::meta('<'));
+    assert_eq!(point(&ed), 0);
+    ed.handle_key(KeyStroke::meta('>'));
+    assert_eq!(point(&ed), 11);
+
+    ed.handle_key(KeyStroke::new(true, false, false, Key::Left));
+    assert_eq!(point(&ed), 6);
+    ed.handle_key(KeyStroke::new(true, false, false, Key::Right));
+    assert_eq!(point(&ed), 11);
+
+    // M-d kills the word after point and C-y yanks it back (same kill ring).
+    ed.handle_key(KeyStroke::meta('<'));
+    ed.handle_key(KeyStroke::meta('f'));
+    ed.handle_key(KeyStroke::meta('d'));
+    assert_eq!(value(&ed), "hello");
+    ed.handle_key(KeyStroke::ctrl('y'));
+    assert_eq!(value(&ed), "hello world");
+
+    // M-DEL kills the previous word; C-k kills to end; C-y yanks from the
+    // same kill ring.
+    ed.handle_key(KeyStroke::new(false, true, false, Key::Backspace));
+    assert_eq!(value(&ed), "hello ");
+    ed.handle_key(KeyStroke::ctrl('y'));
+    assert_eq!(value(&ed), "hello world");
+    ed.handle_key(KeyStroke::ctrl('a'));
+    ed.handle_key(KeyStroke::ctrl('k'));
+    assert_eq!(value(&ed), "");
+    ed.handle_key(KeyStroke::ctrl('y'));
+    assert_eq!(value(&ed), "hello world");
+
+    // C-Backspace behaves like M-DEL.
+    ed.handle_key(KeyStroke::new(true, false, false, Key::Backspace));
+    assert_eq!(value(&ed), "hello ");
 }

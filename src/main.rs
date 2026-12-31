@@ -23,6 +23,8 @@ fn parse_args() -> (Option<usize>, Vec<PathBuf>) {
     (goto_line, files)
 }
 
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
 fn main() -> io::Result<()> {
     let (goto_line, files) = parse_args();
     let (w, h) = terminal_size();
@@ -47,10 +49,11 @@ fn main() -> io::Result<()> {
     let mut terminal = AnsiTerminal::new(stdout());
     terminal.enter()?;
     let mut renderer = Renderer::new(w, h);
-    let frame = renderer.render(&mut editor);
+    let mut frame = renderer.render(&mut editor);
     terminal.present(&frame)?;
 
     let mut last_activity = Instant::now();
+    let mut last_poll = Instant::now();
     while !editor.quit {
         if editor.suspend {
             editor.suspend = false;
@@ -59,8 +62,9 @@ fn main() -> io::Result<()> {
             editor.resize(nw, nh);
             editor.cursor_visible = true;
             last_activity = Instant::now();
+            last_poll = Instant::now();
             terminal.invalidate();
-            let frame = renderer.render(&mut editor);
+            renderer.render_into(&mut editor, &mut frame);
             terminal.present(&frame)?;
             continue;
         }
@@ -100,8 +104,14 @@ fn main() -> io::Result<()> {
         if editor.compilation_running() && editor.poll_compilation() {
             changed = true;
         }
-        if editor.poll_dired_auto_revert() {
-            changed = true;
+        if last_poll.elapsed() >= POLL_INTERVAL {
+            last_poll = Instant::now();
+            if editor.poll_dired_auto_revert() {
+                changed = true;
+            }
+            if editor.check_external_change() {
+                changed = true;
+            }
         }
         if !had_events && last_activity.elapsed() >= Duration::from_millis(500) {
             editor.cursor_visible = !editor.cursor_visible;
@@ -109,7 +119,7 @@ fn main() -> io::Result<()> {
             changed = true;
         }
         if changed {
-            let frame = renderer.render(&mut editor);
+            renderer.render_into(&mut editor, &mut frame);
             terminal.present(&frame)?;
         }
     }

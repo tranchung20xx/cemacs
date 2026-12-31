@@ -9,6 +9,7 @@ use crate::buffer::GapBuffer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MinibufferMode {
     FindFile,
+    FindFileAtPoint,
     WriteFile,
     InsertFile,
     SwitchBuffer,
@@ -28,11 +29,16 @@ pub enum MinibufferMode {
     DiredChmod,
     DiredDeleteConfirm,
     CompileCommand,
+    GrepFind,
+    FdFind,
+    CommentPrefix,
+    InsertSnippet,
 }
 
 impl MinibufferMode {
     pub const ALL: &'static [MinibufferMode] = &[
         MinibufferMode::FindFile,
+        MinibufferMode::FindFileAtPoint,
         MinibufferMode::WriteFile,
         MinibufferMode::InsertFile,
         MinibufferMode::SwitchBuffer,
@@ -52,12 +58,17 @@ impl MinibufferMode {
         MinibufferMode::DiredChmod,
         MinibufferMode::DiredDeleteConfirm,
         MinibufferMode::CompileCommand,
+        MinibufferMode::GrepFind,
+        MinibufferMode::FdFind,
+        MinibufferMode::CommentPrefix,
+        MinibufferMode::InsertSnippet,
     ];
 
     /// Stable identifier used when persisting minibuffer history.
     pub fn name(self) -> &'static str {
         match self {
             MinibufferMode::FindFile => "find-file",
+            MinibufferMode::FindFileAtPoint => "find-file-at-point",
             MinibufferMode::WriteFile => "write-file",
             MinibufferMode::InsertFile => "insert-file",
             MinibufferMode::SwitchBuffer => "switch-buffer",
@@ -77,6 +88,10 @@ impl MinibufferMode {
             MinibufferMode::DiredChmod => "dired-chmod",
             MinibufferMode::DiredDeleteConfirm => "dired-delete-confirm",
             MinibufferMode::CompileCommand => "compile-command",
+            MinibufferMode::GrepFind => "grep-find",
+            MinibufferMode::FdFind => "fd-find",
+            MinibufferMode::CommentPrefix => "comment-prefix",
+            MinibufferMode::InsertSnippet => "insert-snippet",
         }
     }
 
@@ -129,6 +144,9 @@ impl MinibufferMode {
                 | MinibufferMode::QueryReplaceSearch
                 | MinibufferMode::QueryReplaceWith
                 | MinibufferMode::CompileCommand
+                | MinibufferMode::GrepFind
+                | MinibufferMode::FindFileAtPoint
+                | MinibufferMode::CommentPrefix
         )
     }
 
@@ -136,6 +154,7 @@ impl MinibufferMode {
         matches!(
             self,
             MinibufferMode::FindFile
+                | MinibufferMode::FindFileAtPoint
                 | MinibufferMode::DiredDir
                 | MinibufferMode::WriteFile
                 | MinibufferMode::InsertFile
@@ -147,6 +166,9 @@ impl MinibufferMode {
                 | MinibufferMode::ExecuteExtended
                 | MinibufferMode::DescribeCommand
                 | MinibufferMode::SelectTheme
+                | MinibufferMode::CommentPrefix
+                | MinibufferMode::InsertSnippet
+                | MinibufferMode::FdFind
         )
     }
 }
@@ -176,6 +198,9 @@ pub struct Minibuffer {
     pub history_idx: Option<usize>,
     pub saved_input: String,
     pub candidates: Vec<CompletionCandidate>,
+    /// Precomputed candidate source for pickers that do not recompute the
+    /// listing on every keystroke (e.g. fd-find).
+    pub source_candidates: Vec<CompletionCandidate>,
     pub selected_idx: usize,
     pub extra: Option<String>,
     /// Focused buffer's directory; relative paths resolve against this.
@@ -194,6 +219,7 @@ impl Minibuffer {
             history_idx: None,
             saved_input: String::new(),
             candidates: Vec::new(),
+            source_candidates: Vec::new(),
             selected_idx: 0,
             extra: None,
             base_dir: PathBuf::from("."),
@@ -254,9 +280,13 @@ impl Minibuffer {
         }
     }
 
-    pub fn kill_to_end(&mut self) {
+    pub fn kill_to_end(&mut self) -> String {
         if self.point < self.input.len() {
+            let killed = self.input.slice_to_string(self.point, self.input.len());
             self.input.delete(self.point, self.input.len());
+            killed
+        } else {
+            String::new()
         }
     }
 
@@ -266,6 +296,27 @@ impl Minibuffer {
 
     pub fn forward_char(&mut self) {
         self.point = self.input.next_char_boundary(self.point);
+    }
+
+    pub fn forward_word(&mut self) {
+        self.point = crate::buffer::word_end(&self.input, self.point);
+    }
+
+    pub fn backward_word(&mut self) {
+        self.point = crate::buffer::word_start(&self.input, self.point);
+    }
+
+    pub fn kill_word(&mut self) -> String {
+        let start = self.point;
+        let end = crate::buffer::word_end(&self.input, start);
+        if end > start {
+            let killed = self.input.slice_to_string(start, end);
+            self.input.delete(start, end);
+            self.point = start;
+            killed
+        } else {
+            String::new()
+        }
     }
 
     pub fn beginning_of_line(&mut self) {
@@ -311,30 +362,16 @@ impl Minibuffer {
         }
     }
 
-    pub fn backward_kill_word(&mut self) {
+    pub fn backward_kill_word(&mut self) -> String {
         let end = self.point;
-        let mut p = end;
-        while p > 0 {
-            let prev = self.input.prev_char_boundary(p);
-            if let Some(c) = self.input.char_at(prev)
-                && c.is_alphanumeric()
-            {
-                break;
-            }
-            p = prev;
-        }
-        while p > 0 {
-            let prev = self.input.prev_char_boundary(p);
-            if let Some(c) = self.input.char_at(prev)
-                && !c.is_alphanumeric()
-            {
-                break;
-            }
-            p = prev;
-        }
-        if p < end {
-            self.input.delete(p, end);
-            self.point = p;
+        let start = crate::buffer::word_start(&self.input, end);
+        if start < end {
+            let killed = self.input.slice_to_string(start, end);
+            self.input.delete(start, end);
+            self.point = start;
+            killed
+        } else {
+            String::new()
         }
     }
 
@@ -397,11 +434,6 @@ impl History {
 
     /// Persist all mode histories as `mode<TAB>escaped_value` lines.
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let mut out = String::new();
         for &mode in MinibufferMode::ALL {
             let Some(list) = self.map.get(&mode) else {
@@ -415,15 +447,7 @@ impl History {
                 out.push('\n');
             }
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, out.as_bytes())?;
-        match fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        crate::fsutil::atomic_write(path, out.as_bytes())
     }
 
     /// Load persisted history. A missing file yields an empty history.
@@ -503,75 +527,195 @@ pub fn history_file_path() -> Option<PathBuf> {
 
 /// Score `query` against `candidate` using Emacs-style `flex` matching.
 /// Higher is better; returns `None` when `query` is not a subsequence.
+/// Uses an optimal alignment (dynamic programming) over query and candidate
+/// characters, rewarding consecutive matches and word-boundary starts while
+/// penalizing skipped characters.
 pub fn flex_score(query: &str, candidate: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    let q_low = query.to_lowercase();
-    let c_low = candidate.to_lowercase();
-    if c_low == q_low {
-        return Some(10_000 + if candidate == query { 100 } else { 0 });
+    if query.is_ascii() && candidate.is_ascii() {
+        let q = query.to_ascii_lowercase().into_bytes();
+        let mut prev = Vec::new();
+        let mut cur = Vec::new();
+        flex_score_ascii(&q, candidate.as_bytes(), &mut prev, &mut cur)
+    } else {
+        flex_score_unicode(query, candidate)
     }
-    if c_low.starts_with(&q_low) {
-        let bonus = if candidate.starts_with(query) { 50 } else { 0 };
-        return Some(5_000 + bonus - candidate.len() as i32);
+}
+
+const FLEX_BASE: i32 = 10;
+const FLEX_START_BONUS: i32 = 25;
+const FLEX_BOUNDARY_BONUS: i32 = 18;
+const FLEX_CONSECUTIVE_BONUS: i32 = 20;
+const FLEX_GAP_PENALTY: i32 = 3;
+const FLEX_NEG: i32 = i32::MIN / 4;
+
+fn flex_is_boundary(ch: char) -> bool {
+    matches!(ch, '-' | '_' | '/' | '.' | ' ')
+}
+
+#[inline]
+fn flex_match_bonus(j: usize, boundary_prev: bool) -> i32 {
+    let mut bonus = FLEX_BASE;
+    if j == 0 {
+        bonus += FLEX_START_BONUS;
+    } else if boundary_prev {
+        bonus += FLEX_BOUNDARY_BONUS;
     }
-    if let Some(pos) = c_low.find(&q_low) {
-        return Some(2_000 - (pos as i32) * 2 - candidate.len() as i32);
+    bonus
+}
+
+/// ASCII fast path. `q` must already be ASCII-lowercased. Reuses `prev` and
+/// `cur` scratch buffers across candidates.
+fn flex_score_ascii(
+    q: &[u8],
+    candidate: &[u8],
+    prev: &mut Vec<i32>,
+    cur: &mut Vec<i32>,
+) -> Option<i32> {
+    let m = candidate.len();
+    if q.len() > m {
+        return None;
+    }
+    // Cheap ordered-subsequence prefilter before running the DP.
+    let mut qi = 0usize;
+    for &b in candidate {
+        if qi < q.len() && b.to_ascii_lowercase() == q[qi] {
+            qi += 1;
+        }
+    }
+    if qi != q.len() {
+        return None;
     }
 
-    // Flex ordered subsequence matching: prefer word-boundary matches over mid-word ones.
-    let q_chars: Vec<char> = q_low.chars().collect();
-    let c_chars: Vec<char> = c_low.chars().collect();
-    let is_boundary = |i: usize| -> bool {
-        i == 0 || matches!(c_chars[i - 1], '-' | '_' | '/' | '.' | ' ')
-    };
-    let mut pos = 0usize;
-    let mut score = 0i32;
-    let mut prev_match: Option<usize> = None;
+    prev.clear();
+    prev.resize(m, FLEX_NEG);
+    for j in 0..m {
+        let cb = candidate[j].to_ascii_lowercase();
+        if cb == q[0] {
+            let boundary = j > 0 && flex_is_boundary(candidate[j - 1] as char);
+            prev[j] = flex_match_bonus(j, boundary) - FLEX_GAP_PENALTY * j as i32;
+        }
+    }
 
-    for &qc in &q_chars {
-        let mut chosen: Option<usize> = None;
-        let mut first_any: Option<usize> = None;
-        for ci in pos..c_chars.len() {
-            if c_chars[ci] == qc {
-                if first_any.is_none() {
-                    first_any = Some(ci);
-                }
-                if is_boundary(ci) || prev_match == Some(ci.saturating_sub(1)) && ci > 0 {
-                    chosen = Some(ci);
-                    break;
+    cur.clear();
+    cur.resize(m, FLEX_NEG);
+    for &qc in q.iter().skip(1) {
+        cur.fill(FLEX_NEG);
+        let mut best_prev = FLEX_NEG;
+        for j in 0..m {
+            if j > 0 {
+                let k = j - 1;
+                if prev[k] != FLEX_NEG {
+                    let candidate_score = prev[k] + FLEX_GAP_PENALTY * k as i32;
+                    if candidate_score > best_prev {
+                        best_prev = candidate_score;
+                    }
                 }
             }
+            if candidate[j].to_ascii_lowercase() != qc {
+                continue;
+            }
+            let mut best = FLEX_NEG;
+            if best_prev != FLEX_NEG {
+                best = best_prev - FLEX_GAP_PENALTY * (j - 1) as i32;
+            }
+            if j > 0 && prev[j - 1] != FLEX_NEG {
+                let adjacent = prev[j - 1] + FLEX_CONSECUTIVE_BONUS;
+                if adjacent > best {
+                    best = adjacent;
+                }
+            }
+            if best != FLEX_NEG {
+                let boundary = j > 0 && flex_is_boundary(candidate[j - 1] as char);
+                cur[j] = best + flex_match_bonus(j, boundary);
+            }
         }
-        let Some(ci) = chosen.or(first_any) else {
-            return None;
-        };
-        score += 10;
-        if ci == 0 {
-            score += 40;
-        } else if is_boundary(ci) {
-            score += 35;
-        }
-        if ci > 0 && prev_match == Some(ci - 1) {
-            score += 15;
-        }
-        prev_match = Some(ci);
-        pos = ci + 1;
+        std::mem::swap(prev, cur);
     }
 
-    Some(score - (candidate.len() as i32) / 2)
+    let best = prev.iter().copied().max().filter(|&s| s != FLEX_NEG)?;
+    Some(best - m as i32)
+}
+
+fn flex_score_unicode(query: &str, candidate: &str) -> Option<i32> {
+    let q_chars: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    let c_chars: Vec<char> = candidate.chars().flat_map(|c| c.to_lowercase()).collect();
+    if q_chars.len() > c_chars.len() {
+        return None;
+    }
+
+    let m = c_chars.len();
+    let mut prev = vec![FLEX_NEG; m];
+    for j in 0..m {
+        if c_chars[j] == q_chars[0] {
+            let boundary = j > 0 && flex_is_boundary(c_chars[j - 1]);
+            prev[j] = flex_match_bonus(j, boundary) - FLEX_GAP_PENALTY * j as i32;
+        }
+    }
+
+    for &qc in q_chars.iter().skip(1) {
+        let mut cur = vec![FLEX_NEG; m];
+        // Best `prev[k] - GAP_PENALTY * (j - k - 1)` for `k < j`:
+        // rewrite as `(prev[k] + GAP_PENALTY * k) - GAP_PENALTY * (j - 1)`.
+        let mut best_prev = FLEX_NEG;
+        for j in 0..m {
+            if j > 0 {
+                let k = j - 1;
+                if prev[k] != FLEX_NEG {
+                    let candidate_score = prev[k] + FLEX_GAP_PENALTY * k as i32;
+                    if candidate_score > best_prev {
+                        best_prev = candidate_score;
+                    }
+                }
+            }
+            if c_chars[j] != qc {
+                continue;
+            }
+            let mut best = FLEX_NEG;
+            if best_prev != FLEX_NEG {
+                best = best_prev - FLEX_GAP_PENALTY * (j - 1) as i32;
+            }
+            if j > 0 && prev[j - 1] != FLEX_NEG {
+                let adjacent = prev[j - 1] + FLEX_CONSECUTIVE_BONUS;
+                if adjacent > best {
+                    best = adjacent;
+                }
+            }
+            if best != FLEX_NEG {
+                let boundary = j > 0 && flex_is_boundary(c_chars[j - 1]);
+                cur[j] = best + flex_match_bonus(j, boundary);
+            }
+        }
+        prev = cur;
+    }
+
+    let best = prev.into_iter().max().filter(|&s| s != FLEX_NEG)?;
+    Some(best - candidate.chars().count() as i32)
 }
 
 pub fn flex_filter(query: &str, items: Vec<CompletionCandidate>) -> Vec<CompletionCandidate> {
     if query.is_empty() {
         return items;
     }
+    let ascii_query = query.is_ascii().then(|| query.to_ascii_lowercase().into_bytes());
+    let mut prev = Vec::new();
+    let mut cur = Vec::new();
     let mut scored: Vec<(i32, usize, CompletionCandidate)> = items
         .into_iter()
         .enumerate()
         .filter_map(|(idx, cand)| {
-            flex_score(query, &cand.display).map(|s| (s, idx, cand))
+            let score = if let Some(q) = ascii_query.as_deref() {
+                if cand.display.is_ascii() {
+                    flex_score_ascii(q, cand.display.as_bytes(), &mut prev, &mut cur)
+                } else {
+                    flex_score_unicode(query, &cand.display)
+                }
+            } else {
+                flex_score_unicode(query, &cand.display)
+            };
+            score.map(|s| (s, idx, cand))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -604,6 +748,7 @@ pub fn complete_path_fido(
     input: &str,
     base_dir: &Path,
     include_current: bool,
+    show_hidden: bool,
 ) -> Vec<CompletionCandidate> {
     let expanded = expand_tilde(input);
     let (dir, query) = if expanded.is_empty() {
@@ -658,7 +803,7 @@ pub fn complete_path_fido(
     }
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !query.starts_with('.') && name.starts_with('.') {
+        if !show_hidden && name.starts_with('.') {
             continue;
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);

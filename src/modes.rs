@@ -2,7 +2,7 @@ use std::path::Path;
 
 pub use crate::theme::Theme;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ModeId {
     #[default]
     Fundamental,
@@ -10,6 +10,7 @@ pub enum ModeId {
     Rust,
     C,
     Go,
+    Java,
     Python,
     Markdown,
     Json,
@@ -29,6 +30,7 @@ impl ModeId {
             ModeId::Rust => "Rust",
             ModeId::C => "C",
             ModeId::Go => "Go",
+            ModeId::Java => "Java",
             ModeId::Python => "Python",
             ModeId::Markdown => "Markdown",
             ModeId::Json => "JSON",
@@ -48,6 +50,7 @@ impl ModeId {
             ModeId::Rust => "Major mode for editing Rust source code.",
             ModeId::C => "Major mode for editing C/C++ source code.",
             ModeId::Go => "Major mode for editing Go source code.",
+            ModeId::Java => "Major mode for editing Java source code.",
             ModeId::Python => "Major mode for editing Python source code.",
             ModeId::Markdown => "Major mode for editing Markdown documents.",
             ModeId::Json => "Major mode for editing JSON files.",
@@ -62,7 +65,7 @@ impl ModeId {
 
     pub fn comment_prefix(self) -> Option<&'static str> {
         match self {
-            ModeId::Rust | ModeId::C | ModeId::Go => Some("//"),
+            ModeId::Rust | ModeId::C | ModeId::Go | ModeId::Java => Some("//"),
             ModeId::Python | ModeId::Toml => Some("#"),
             _ => None,
         }
@@ -71,7 +74,13 @@ impl ModeId {
     pub fn auto_indents_on_ret(self) -> bool {
         matches!(
             self,
-            ModeId::Rust | ModeId::C | ModeId::Go | ModeId::Python | ModeId::Json | ModeId::Toml
+            ModeId::Rust
+                | ModeId::C
+                | ModeId::Go
+                | ModeId::Java
+                | ModeId::Python
+                | ModeId::Json
+                | ModeId::Toml
         )
     }
 
@@ -80,6 +89,7 @@ impl ModeId {
             ModeId::Rust => RUST_KEYWORDS,
             ModeId::C => C_KEYWORDS,
             ModeId::Go => GO_KEYWORDS,
+            ModeId::Java => JAVA_KEYWORDS,
             ModeId::Python => PYTHON_KEYWORDS,
             ModeId::Json => JSON_KEYWORDS,
             _ => &[],
@@ -101,6 +111,7 @@ pub fn detect_mode(path: Option<&Path>, content: &str) -> ModeId {
                 "rs" => return ModeId::Rust,
                 "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => return ModeId::C,
                 "go" => return ModeId::Go,
+                "java" => return ModeId::Java,
                 "py" | "pyi" => return ModeId::Python,
                 "md" | "markdown" => return ModeId::Markdown,
                 "json" => return ModeId::Json,
@@ -161,6 +172,16 @@ const C_KEYWORDS: &[&str] = &[
     "delete",
 ];
 
+const JAVA_KEYWORDS: &[&str] = &[
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+    "const", "continue", "default", "do", "double", "else", "enum", "extends", "final",
+    "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int",
+    "interface", "long", "native", "new", "package", "permits", "private", "protected",
+    "public", "record", "return", "sealed", "short", "static", "strictfp", "super", "switch",
+    "synchronized", "this", "throw", "throws", "transient", "try", "var", "void", "volatile",
+    "when", "while", "yield", "true", "false", "null",
+];
+
 const PYTHON_KEYWORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
     "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
@@ -192,7 +213,7 @@ pub fn highlight_line(mode: ModeId, line: &str, mut state: LexState) -> (Vec<Spa
             }
             return (spans, state);
         }
-        ModeId::Rust | ModeId::C | ModeId::Go => {
+        ModeId::Rust | ModeId::C | ModeId::Go | ModeId::Java => {
             highlight_c_like(mode, line, &mut state, &mut spans);
             return (spans, state);
         }
@@ -212,7 +233,11 @@ pub fn highlight_line(mode: ModeId, line: &str, mut state: LexState) -> (Vec<Spa
             highlight_compilation(line, &mut spans);
             return (spans, state);
         }
-        ModeId::Fundamental | ModeId::Text | ModeId::Help | ModeId::BufferList => {
+        ModeId::BufferList => {
+            highlight_buffer_list(line, &mut spans);
+            return (spans, state);
+        }
+        ModeId::Fundamental | ModeId::Text | ModeId::Help => {
             return (spans, state);
         }
     }
@@ -238,6 +263,7 @@ fn highlight_c_like(mode: ModeId, line: &str, state: &mut LexState, spans: &mut 
     let keywords = match mode {
         ModeId::Rust => RUST_KEYWORDS,
         ModeId::Go => GO_KEYWORDS,
+        ModeId::Java => JAVA_KEYWORDS,
         _ => C_KEYWORDS,
     };
 
@@ -319,7 +345,7 @@ fn highlight_c_like(mode: ModeId, line: &str, state: &mut LexState, spans: &mut 
         }
         // String or char literal
         if b == b'"'
-            || (matches!(mode, ModeId::C | ModeId::Go) && b == b'\'')
+            || (matches!(mode, ModeId::C | ModeId::Go | ModeId::Java) && b == b'\'')
         {
             let quote = b;
             let start = i;
@@ -464,6 +490,41 @@ fn highlight_hash_lang(mode: ModeId, line: &str, spans: &mut Vec<Span>) {
             continue;
         }
         i += 1;
+    }
+}
+
+fn highlight_buffer_list(line: &str, spans: &mut Vec<Span>) {
+    // Skip the two header rows of the `*Buffer List*` format.
+    if line.starts_with("CRM") || line.starts_with("---") {
+        return;
+    }
+    // Entry rows are `"{flags}  {name:<20} {size:>5}  {mode:<14} {file}"`:
+    // the flags prefix is 3 ASCII chars + 2 spaces, so the name starts at
+    // char column 5. Short names sit inside the 20-char field (padded with
+    // spaces); longer names are not truncated and end at the first double
+    // space (the size column separator). Dired buffer names end with `/`
+    // and get the directory face, like dired entries.
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let Some(&(start, _)) = chars.get(5) else {
+        return;
+    };
+    let rest: String = chars[5..].iter().map(|(_, c)| *c).collect();
+    let short_field = rest.chars().take(20).collect::<String>();
+    let name = if chars.len() > 25 && chars[25].1 != ' ' {
+        // Name overflows the 20-char field: it runs until the size column.
+        match rest.find("  ") {
+            Some(i) => rest[..i].trim_end(),
+            None => rest.trim_end(),
+        }
+    } else {
+        short_field.trim_end()
+    };
+    if name.ends_with('/') {
+        spans.push(Span {
+            start,
+            end: start + name.len(),
+            kind: TokenKind::Directory,
+        });
     }
 }
 

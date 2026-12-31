@@ -1,9 +1,18 @@
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Resolve the cemacs config directory from environment values:
+use directories::ProjectDirs;
+
+fn project_dirs() -> Option<ProjectDirs> {
+    ProjectDirs::from("", "", "cemacs")
+}
+
+/// Resolve the cemacs config directory from explicit environment values:
 /// `$XDG_CONFIG_HOME/cemacs`, else `%APPDATA%/cemacs` on Windows, else
 /// `$HOME/.config/cemacs`.
+///
+/// Runtime path resolution uses `directories::ProjectDirs`; this pure helper
+/// remains for deterministic tests and `history_file_path_from` callers.
 pub fn config_dir_from(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
@@ -23,12 +32,35 @@ pub fn config_dir_from(
     None
 }
 
+/// OS-standard config directory: `$XDG_CONFIG_HOME/cemacs` or
+/// `$HOME/.config/cemacs` on Linux; `Library/Application Support/cemacs` on
+/// macOS; `%APPDATA%/cemacs/config` on Windows.
 pub fn config_dir() -> Option<PathBuf> {
-    config_dir_from(
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        std::env::var_os("APPDATA").as_deref(),
+    project_dirs().map(|d| d.config_dir().to_path_buf())
+}
+
+/// Cache directory for temporary/derived data: `$XDG_CACHE_HOME/cemacs` or
+/// `$HOME/.cache/cemacs` on Linux.
+pub fn cache_dir() -> Option<PathBuf> {
+    project_dirs().map(|d| d.cache_dir().to_path_buf())
+}
+
+/// State directory for future lock/temp files: `$XDG_STATE_HOME/cemacs` or
+/// `$HOME/.local/state/cemacs` on Linux, falling back to [`cache_dir`] where
+/// the platform has no state directory.
+pub fn state_dir() -> Option<PathBuf> {
+    let dirs = project_dirs()?;
+    Some(
+        dirs.state_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dirs.cache_dir().to_path_buf()),
     )
+}
+
+/// Data directory: `$XDG_DATA_HOME/cemacs` or `$HOME/.local/share/cemacs`
+/// on Linux. Dired's freedesktop trash keeps using `$XDG_DATA_HOME/Trash`.
+pub fn data_dir() -> Option<PathBuf> {
+    project_dirs().map(|d| d.data_dir().to_path_buf())
 }
 
 pub fn config_file(name: &str) -> Option<PathBuf> {
@@ -41,4 +73,8 @@ pub fn history_file_path() -> Option<PathBuf> {
 
 pub fn keys_config_path() -> Option<PathBuf> {
     config_file("keys.conf")
+}
+
+pub fn snippets_file_path() -> Option<PathBuf> {
+    config_file("snippets")
 }

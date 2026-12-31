@@ -85,6 +85,7 @@ fn keyword_sources_available_for_programming_modes() {
     for (mode, content, expected) in [
         (ModeId::C, "ret", "return"),
         (ModeId::Go, "ret", "return"),
+        (ModeId::Java, "ret", "return"),
         (ModeId::Python, "ret", "return"),
         (ModeId::Json, "tru", "true"),
     ] {

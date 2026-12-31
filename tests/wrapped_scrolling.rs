@@ -18,7 +18,8 @@ fn frame_contains_cursor(frame: &Frame) -> bool {
 }
 
 fn top_byte(ed: &Editor) -> usize {
-    ed.windows.find(ed.active_window).unwrap().top_byte
+    let pin = ed.windows.find(ed.active_window).unwrap().top_pin;
+    ed.active_buffer().pin(pin)
 }
 
 #[test]

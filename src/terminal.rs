@@ -150,7 +150,7 @@ impl<W: Write> AnsiBackend<W> {
         }
         self.out.flush()?;
 
-        self.front = frame.cells.clone();
+        self.front.clone_from(&frame.cells);
         self.force_full = false;
         Ok(())
     }
@@ -181,16 +181,9 @@ fn write_color<W: Write>(out: &mut W, color: Color, foreground: bool) -> io::Res
 
 #[cfg(unix)]
 pub fn terminal_size() -> (u16, u16) {
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
-            && ws.ws_col > 0
-            && ws.ws_row > 0
-        {
-            (ws.ws_col, ws.ws_row)
-        } else {
-            (80, 24)
-        }
+    match rustix::termios::tcgetwinsize(rustix::stdio::stdout()) {
+        Ok(ws) if ws.ws_col > 0 && ws.ws_row > 0 => (ws.ws_col, ws.ws_row),
+        _ => (80, 24),
     }
 }
 
@@ -214,29 +207,52 @@ fn default_recognizer() -> KeyRecognizer {
 #[cfg(unix)]
 mod unix {
     use super::{KeyDecoder, KeyRecognizer, TerminalEvent, default_recognizer, terminal_size};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::Errno;
+    use rustix::stdio::stdin;
+    use rustix::termios::{
+        OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+    };
+    use signal_hook::consts::signal::{SIGTSTP, SIGWINCH};
     use std::io;
-    use std::sync::Once;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
-    static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
-    static SIGWINCH_INSTALLED: Once = Once::new();
+    static RESIZE_PENDING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    static SIGWINCH_REGISTERED: OnceLock<Result<(), i32>> = OnceLock::new();
 
-    extern "C" fn handle_sigwinch(_: libc::c_int) {
-        RESIZE_PENDING.store(true, Ordering::SeqCst);
+    fn resize_flag() -> io::Result<&'static Arc<AtomicBool>> {
+        let flag = RESIZE_PENDING.get_or_init(|| Arc::new(AtomicBool::new(false)));
+        let registered = SIGWINCH_REGISTERED.get_or_init(|| {
+            signal_hook::flag::register(SIGWINCH, Arc::clone(flag))
+                .map(|_| ())
+                .map_err(|e| e.raw_os_error().unwrap_or(0))
+        });
+        match registered {
+            Ok(()) => Ok(flag),
+            Err(code) => Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("failed to register SIGWINCH handler: os error {code}"),
+            )),
+        }
     }
 
-    fn install_sigwinch_handler() {
-        SIGWINCH_INSTALLED.call_once(|| unsafe {
-            libc::signal(
-                libc::SIGWINCH,
-                handle_sigwinch as *const () as libc::sighandler_t,
-            );
-        });
+    fn take_resize_pending() -> bool {
+        RESIZE_PENDING
+            .get()
+            .is_some_and(|flag| flag.swap(false, Ordering::SeqCst))
+    }
+
+    fn duration_to_timespec(timeout: Duration) -> Timespec {
+        Timespec {
+            tv_sec: timeout.as_secs().min(i64::MAX as u64) as _,
+            tv_nsec: timeout.subsec_nanos() as _,
+        }
     }
 
     pub struct UnixTty {
-        orig_termios: Option<libc::termios>,
+        orig_termios: Option<Termios>,
         decoder: KeyDecoder,
         recognizer: KeyRecognizer,
         last_size: (u16, u16),
@@ -253,36 +269,23 @@ mod unix {
         }
 
         pub fn enable_raw(&mut self) -> io::Result<()> {
-            install_sigwinch_handler();
-            unsafe {
-                let mut orig: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(libc::STDIN_FILENO, &mut orig) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let mut raw = orig;
-                raw.c_iflag &= !(libc::BRKINT
-                    | libc::ICRNL
-                    | libc::INPCK
-                    | libc::ISTRIP
-                    | libc::IXON);
-                raw.c_oflag &= !libc::OPOST;
-                raw.c_cflag |= libc::CS8;
-                raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
-                raw.c_cc[libc::VMIN as usize] = 0;
-                raw.c_cc[libc::VTIME as usize] = 0;
-                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                self.orig_termios = Some(orig);
-            }
+            resize_flag()?;
+            let stdin = stdin();
+            let orig = tcgetattr(stdin)?;
+            let mut raw = orig.clone();
+            raw.make_raw();
+            // Keep reads non-blocking even if poll reports a stale readiness;
+            // cfmakeraw sets VMIN to 1.
+            raw.special_codes[SpecialCodeIndex::VMIN] = 0;
+            raw.special_codes[SpecialCodeIndex::VTIME] = 0;
+            tcsetattr(stdin, OptionalActions::Now, &raw)?;
+            self.orig_termios = Some(orig);
             Ok(())
         }
 
         pub fn disable_raw(&mut self) {
             if let Some(orig) = self.orig_termios.take() {
-                unsafe {
-                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &orig);
-                }
+                let _ = tcsetattr(stdin(), OptionalActions::Now, &orig);
             }
         }
 
@@ -299,15 +302,13 @@ mod unix {
         }
 
         pub fn suspend_raw(&mut self) {
-            unsafe {
-                libc::raise(libc::SIGTSTP);
-            }
+            let _ = signal_hook::low_level::raise(SIGTSTP);
         }
 
         pub fn poll_events(&mut self, timeout: Duration) -> io::Result<Vec<TerminalEvent>> {
             let mut events = Vec::new();
             let check_resize = |events: &mut Vec<TerminalEvent>, last_size: &mut (u16, u16)| {
-                if RESIZE_PENDING.swap(false, Ordering::SeqCst) {
+                if take_resize_pending() {
                     let sz = terminal_size();
                     *last_size = sz;
                     events.push(TerminalEvent::Resize(sz.0, sz.1));
@@ -315,60 +316,64 @@ mod unix {
             };
             check_resize(&mut events, &mut self.last_size);
 
-            let ms = timeout
-                .as_millis()
-                .min(i32::MAX as u128)
-                .try_into()
-                .unwrap_or(i32::MAX);
-            let mut pfd = libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+            let stdin = stdin();
+            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+            let ts = duration_to_timespec(timeout);
+            let ready = match poll(&mut fds, Some(&ts)) {
+                Ok(n) => n,
+                Err(Errno::INTR) => {
                     check_resize(&mut events, &mut self.last_size);
                     return Ok(events);
                 }
-                return Err(err);
-            }
-            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let mut buf = [0u8; 1024];
-                let n = unsafe {
-                    libc::read(
-                        libc::STDIN_FILENO,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                };
-                if n > 0 {
-                    self.decoder.feed(&buf[..n as usize]);
-                    events.extend(self.recognizer.recognize_all(self.decoder.drain()));
-                } else if n == 0 {
+                Err(e) => return Err(io::Error::from(e)),
+            };
+
+            if ready > 0 {
+                let revents = fds[0].revents();
+                if revents.contains(PollFlags::IN) {
+                    let mut buf = [0u8; 1024];
+                    match rustix::io::read(stdin, &mut buf) {
+                        Ok(n) if n > 0 => {
+                            self.decoder.feed(&buf[..n]);
+                            events.extend(self.recognizer.recognize_all(self.decoder.drain()));
+                        }
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "stdin closed",
+                            ));
+                        }
+                        Err(Errno::INTR) => {}
+                        Err(e) => return Err(io::Error::from(e)),
+                    }
+                } else if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "stdin closed",
                     ));
-                } else {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
                 }
-            } else if rc > 0
-                && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "stdin closed",
-                ));
-            } else if rc == 0 && self.decoder.has_pending() {
+            } else if self.decoder.has_pending() {
                 events.extend(self.recognizer.recognize_all(self.decoder.flush_timeout()));
             }
             check_resize(&mut events, &mut self.last_size);
             Ok(events)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::duration_to_timespec;
+        use std::time::Duration;
+
+        #[test]
+        fn duration_to_timespec_splits_seconds_and_nanos() {
+            let ts = duration_to_timespec(Duration::from_millis(1250));
+            assert_eq!(ts.tv_sec, 1);
+            assert_eq!(ts.tv_nsec as i64, 250_000_000);
+            let zero = duration_to_timespec(Duration::ZERO);
+            assert_eq!(zero.tv_sec, 0);
+            assert_eq!(zero.tv_nsec as i64, 0);
         }
     }
 }

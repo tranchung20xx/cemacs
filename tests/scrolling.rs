@@ -18,7 +18,8 @@ fn window_top_line(ed: &mut Editor) -> usize {
     let top = ed
         .windows
         .find(ed.active_window)
-        .map(|w| w.top_byte)
+        .map(|w| w.top_pin)
+        .map(|pin| ed.active_buffer().pin(pin))
         .unwrap_or(0);
     ed.active_buffer_mut().text.byte_to_line(top)
 }

@@ -27,7 +27,7 @@ pub fn indentation_for_newline(
 
     let mut indent = leading.to_string();
     match mode {
-        ModeId::Rust | ModeId::C | ModeId::Go | ModeId::Json => {
+        ModeId::Rust | ModeId::C | ModeId::Go | ModeId::Java | ModeId::Json => {
             if ends_with_opener(before.trim_end()) {
                 indent.push_str(&indent_unit(tab_width, indent_tabs_mode));
             }

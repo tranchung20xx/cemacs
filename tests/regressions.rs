@@ -356,3 +356,51 @@ fn long_minibuffer_input_scrolls_horizontally() {
     );
     assert_eq!(frame.cursor.0, 29);
 }
+
+#[test]
+fn query_replace_bang_runs_one_pass_and_undoes_once() {
+    let mut ed = Editor::new(80, 24);
+    ed.active_buffer_mut().set_content("cat dog cat");
+    ed.active_buffer_mut().point = 0;
+
+    ed.handle_key(KeyStroke::ctrl_meta('%'));
+    type_str(&mut ed, "(cat)\n");
+    type_str(&mut ed, "X$1\n");
+    assert!(ed.query_replace.is_some());
+
+    ed.handle_key(KeyStroke::char('!'));
+    assert!(ed.query_replace.is_none());
+    assert_eq!(ed.active_buffer().text.to_string(), "Xcat dog Xcat");
+    assert_eq!(ed.active_buffer().point, 13);
+    assert_eq!(ed.echo_msg.as_deref(), Some("Replaced 2 occurrence(s)"));
+
+    ed.handle_key(KeyStroke::ctrl('/'));
+    assert_eq!(ed.active_buffer().text.to_string(), "cat dog cat");
+    assert_eq!(ed.active_buffer().point, 3);
+}
+
+#[test]
+fn rust_regex_syntax_in_isearch_and_query_replace() {
+    // Rust regex features not valid in Emacs regexp syntax: inline (?i),
+    // \\d, and named groups with ${name} replacement.
+    let mut ed = Editor::new(80, 24);
+    ed.active_buffer_mut().set_content("abc 42 xyz 7");
+    ed.active_buffer_mut().point = 0;
+
+    ed.handle_key(KeyStroke::ctrl_meta('s'));
+    type_str(&mut ed, "\\d+");
+    let matches = ed.isearch.as_ref().unwrap().matches.clone();
+    assert_eq!(matches, vec![(4, 6), (11, 12)]);
+    ed.handle_key(KeyStroke::ctrl('g'));
+
+    let mut ed = Editor::new(80, 24);
+    ed.active_buffer_mut().set_content("Code 123 and code 456");
+    ed.active_buffer_mut().point = 0;
+    ed.handle_key(KeyStroke::ctrl_meta('%'));
+    type_str(&mut ed, "(?i)code (?P<num>\\d+)\n");
+    type_str(&mut ed, "${num}!\n");
+    assert!(ed.query_replace.is_some());
+    ed.handle_key(KeyStroke::char('!'));
+    assert_eq!(ed.active_buffer().text.to_string(), "123! and 456!");
+    assert_eq!(ed.echo_msg.as_deref(), Some("Replaced 2 occurrence(s)"));
+}

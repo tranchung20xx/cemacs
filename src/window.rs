@@ -1,4 +1,4 @@
-use crate::buffer::{Buffer, BufferId};
+use crate::buffer::{Buffer, BufferId, PinId};
 use crate::layout::{self, RowSpan, ViewMetrics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,20 +35,25 @@ impl Rect {
 pub struct Window {
     pub id: WindowId,
     pub buffer_id: BufferId,
-    pub top_byte: usize,
-    pub point: usize,
+    pub top_pin: PinId,
+    pub point_pin: PinId,
     pub goal_col: Option<usize>,
     pub hscroll: usize,
     pub rect: Rect,
 }
 
 impl Window {
-    pub fn new(id: WindowId, buffer_id: BufferId) -> Self {
+    pub fn new(
+        id: WindowId,
+        buffer_id: BufferId,
+        point_pin: PinId,
+        top_pin: PinId,
+    ) -> Self {
         Self {
             id,
             buffer_id,
-            top_byte: 0,
-            point: 0,
+            top_pin,
+            point_pin,
             goal_col: None,
             hscroll: 0,
             rect: Rect::default(),
@@ -151,19 +156,20 @@ impl Window {
             return;
         }
         let max_len = buf.text.len();
-        self.top_byte = self.top_byte.min(max_len);
+        let top = buf.pin(self.top_pin).min(max_len);
+        buf.set_pin(self.top_pin, top);
         let point = point.min(max_len);
 
-        let top_line = buf.text.byte_to_line(self.top_byte);
+        let top_line = buf.text.byte_to_line(top);
         let (top_lines_start, top_rows) = Self::line_layout(buf, top_line, view);
-        let top_off = self.top_byte.saturating_sub(top_lines_start);
+        let top_off = top.saturating_sub(top_lines_start);
         let top_row_idx = layout::row_index_for_byte(&top_rows, top_off);
 
         let (point_line, point_row, point_ls, point_rows, _point_col) =
             Self::point_visual_info(buf, point, view);
         let point_row_byte = point_ls + point_rows[point_row].start_byte;
 
-        let visible = if point_row_byte < self.top_byte || point < self.top_byte {
+        let visible = if point_row_byte < top || point < top {
             false
         } else if point_line == top_line {
             point_row >= top_row_idx && point_row - top_row_idx < h
@@ -191,7 +197,7 @@ impl Window {
                 h / 2,
                 view,
             );
-            self.top_byte = new_top;
+            buf.set_pin(self.top_pin, new_top);
         }
         self.adjust_hscroll(buf, point, view);
     }
@@ -211,7 +217,7 @@ impl Window {
             m if m == 1 => 0,
             _ => h.saturating_sub(1),
         };
-        self.top_byte = Self::visual_row_byte_above(
+        let new_top = Self::visual_row_byte_above(
             buf,
             point_line,
             point_ls,
@@ -220,6 +226,7 @@ impl Window {
             rows_before,
             view,
         );
+        buf.set_pin(self.top_pin, new_top);
         self.adjust_hscroll(buf, point, view);
     }
 }
@@ -390,12 +397,21 @@ impl WindowNode {
         }
     }
 
-    pub fn split(&mut self, target: WindowId, dir: SplitDir, new_id: WindowId) -> bool {
+    pub fn split(
+        &mut self,
+        target: WindowId,
+        dir: SplitDir,
+        new_id: WindowId,
+        new_point_pin: PinId,
+        new_top_pin: PinId,
+    ) -> bool {
         match self {
             WindowNode::Leaf(w) if w.id == target => {
                 let first = WindowNode::Leaf(w.clone());
                 let mut second_win = w.clone();
                 second_win.id = new_id;
+                second_win.point_pin = new_point_pin;
+                second_win.top_pin = new_top_pin;
                 let second = WindowNode::Leaf(second_win);
                 *self = WindowNode::Split {
                     dir,
@@ -407,7 +423,8 @@ impl WindowNode {
             }
             WindowNode::Leaf(_) => false,
             WindowNode::Split { first, second, .. } => {
-                first.split(target, dir, new_id) || second.split(target, dir, new_id)
+                first.split(target, dir, new_id, new_point_pin, new_top_pin)
+                    || second.split(target, dir, new_id, new_point_pin, new_top_pin)
             }
         }
     }

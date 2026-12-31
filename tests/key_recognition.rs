@@ -3,7 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cemacs::config::{config_dir_from, keys_config_path};
+use cemacs::config::{
+    cache_dir, config_dir, config_dir_from, data_dir, keys_config_path, snippets_file_path,
+    state_dir,
+};
+use cemacs::minibuffer::history_file_path;
 use cemacs::editor::Editor;
 use cemacs::input::{KeyDecoder, TerminalEvent};
 use cemacs::keymap::{Key, KeyStroke};
@@ -229,4 +233,27 @@ fn recognized_keys_drive_editor_commands() {
         ed.handle_key(ks);
     }
     assert_eq!(ed.active_buffer().point, 8);
+}
+
+
+#[test]
+fn directories_runtime_paths_are_under_project_name() {
+    let config = config_dir().expect("config dir");
+    assert!(config.is_absolute());
+    for dir in [
+        config.clone(),
+        cache_dir().expect("cache dir"),
+        state_dir().expect("state dir"),
+        data_dir().expect("data dir"),
+    ] {
+        assert!(dir.is_absolute(), "{dir:?}");
+        assert!(
+            dir.components()
+                .any(|c| c.as_os_str() == std::ffi::OsStr::new("cemacs")),
+            "{dir:?} should contain cemacs"
+        );
+    }
+    assert!(history_file_path().unwrap().starts_with(&config));
+    assert!(keys_config_path().unwrap().starts_with(&config));
+    assert!(snippets_file_path().unwrap().starts_with(&config));
 }

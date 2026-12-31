@@ -72,6 +72,14 @@ fn c_go_json_brace_and_bracket_indentation() {
         "    arr[\n        "
     );
 
+    let java_content = "class Main {";
+    let mut ed = editor_with(ModeId::Java, java_content, java_content.len());
+    ed.handle_key(enter());
+    assert_eq!(
+        ed.active_buffer().text.to_string(),
+        "class Main {\n    "
+    );
+
     let go_content = "func main() {";
     let mut ed = editor_with(ModeId::Go, go_content, go_content.len());
     ed.handle_key(enter());

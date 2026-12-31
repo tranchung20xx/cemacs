@@ -163,3 +163,28 @@ fn config_path_resolution() {
 
     assert!(history_file_path_from(None, None, None).is_none());
 }
+
+#[test]
+fn mx_candidates_include_recent_history_first() {
+    let mut ed = Editor::new(100, 30);
+    assert!(ed.show_line_numbers);
+
+    ed.handle_key(KeyStroke::meta('x'));
+    type_str(&mut ed, "display-line-numbers-mode\n");
+    assert!(!ed.show_line_numbers);
+
+    // Reopening M-x lists the recently executed command first (deduplicated
+    // against the full command list) and RET runs it again.
+    ed.handle_key(KeyStroke::meta('x'));
+    let mini = ed.minibuffer.as_ref().unwrap();
+    assert_eq!(mini.selected().unwrap().value, "display-line-numbers-mode");
+    assert_eq!(
+        mini.candidates
+            .iter()
+            .filter(|c| c.value == "display-line-numbers-mode")
+            .count(),
+        1
+    );
+    ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
+    assert!(ed.show_line_numbers);
+}

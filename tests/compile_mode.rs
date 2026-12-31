@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cemacs::commands;
-use cemacs::compile::{ErrorKind, parse_diagnostic_line};
+use cemacs::compile::{CompilationMsg, ErrorKind, parse_diagnostic_line, spawn_compilation};
 use cemacs::editor::Editor;
 use cemacs::keymap::{CommandId, Key, KeyStroke};
 use cemacs::modes::ModeId;
@@ -442,4 +442,32 @@ fn diagnostic_parser_records_location_spans() {
     assert_eq!(gcc.span, (0, 9));
     let py = parse_diagnostic_line("  File \"app.py\", line 19, in main", 0, &base).unwrap();
     assert_eq!(&"  File \"app.py\", line 19"[py.span.0..py.span.1], "File \"app.py\", line 19");
+}
+
+
+#[test]
+fn compilation_merges_stdout_stderr_in_order_and_survives_invalid_utf8() {
+    let dir = temp_dir("merged");
+    let cmd = r#"i=0; while [ $i -lt 30 ]; do printf 'out%s\n' "$i"; printf 'err%s\n' "$i" >&2; i=$((i+1)); done; printf 'bad\377\376bytes\n'"#;
+    let proc = spawn_compilation(cmd, &dir).unwrap();
+    let mut lines = Vec::new();
+    let mut finished = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !finished && Instant::now() < deadline {
+        match proc.rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(CompilationMsg::Line(line)) => lines.push(line),
+            Ok(CompilationMsg::Finished(_)) => finished = true,
+            Ok(CompilationMsg::SpawnError(e)) => panic!("spawn error: {e}"),
+            Err(_) => {}
+        }
+    }
+    assert!(finished, "compilation did not finish");
+    let mut expected = Vec::new();
+    for i in 0..30 {
+        expected.push(format!("out{i}"));
+        expected.push(format!("err{i}"));
+    }
+    expected.push("bad\u{FFFD}\u{FFFD}bytes".to_string());
+    assert_eq!(lines, expected);
+    let _ = fs::remove_dir_all(&dir);
 }
