@@ -20,7 +20,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
-fn ctrl_x_ctrl_g_opens_file_at_point_and_location() {
+fn ctrl_x_ctrl_d_opens_file_at_point_and_location() {
     let dir = temp_dir("open");
     let notes = dir.join("notes.txt");
     let other = dir.join("other.txt");
@@ -38,7 +38,7 @@ fn ctrl_x_ctrl_g_opens_file_at_point_and_location() {
     }
 
     ed.handle_key(KeyStroke::ctrl('x'));
-    ed.handle_key(KeyStroke::ctrl('g'));
+    ed.handle_key(KeyStroke::ctrl('d'));
 
     assert_eq!(ed.active_buffer().name, "notes.txt");
     // Line 2 (index 1) starts at byte 4; column 2 (index 1) is byte 5.

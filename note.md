@@ -61,7 +61,6 @@
 - add an eframe/egui GUI backend as a thin paint/input layer over the existing Frame renderer, keeping the terminal backend as default and preserving all editor behavior
 - rectangle-mark-mode will be replaced by multiple cursor
 
-
-- ffap should have the ux of file-find
+- ffap should have the ux of file-find like emacs
 - add the / to the dired buffer name and highlight it, eg in list buffer
 - change the ffap to C-x C-d
