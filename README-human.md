@@ -2,13 +2,15 @@
 
 > **Note:** This is the LLM-generated prettier version based on [`README.md`](README.md). [Go to the original human-written version here](README.md).
 
-Hey, this is cemacs: a stupid little Emacs clone that hardcodes everything in its source code. It's a copy of my Emacs workflow (which I stole from Tsoding's Emacs), so if you use it, you're following my flow. That's just how it is.
+Hey, this is cemacs: a stupid little Emacs clone that hardcodes everything in its source code. It copies my own Emacs workflow, which I stole from Tsoding's Emacs. So if you use it, you're following my flow. That's just how it is.
 
-Fair warning: an LLM wrote this. It's slop. I don't understand a single line in this codebase, and you probably shouldn't trust it with anything important. Use it at your own risk. It's still hardcoded and not meant to be extensible like Emacs — that's the point.
+Fair warning: an LLM wrote this. It's slop. I don't understand a single line in this codebase, and you probably shouldn't trust it with anything important. Use it at your own risk. It's hardcoded and not meant to be extensible like Emacs — that's the point.
 
-## What it can do
+It uses vanilla Emacs keybindings. Vim might happen in a fork.
 
-- **Emacs basics:** kill ring, mark/region, undo/redo (`C-/`, `C-?`), universal argument (`C-u`), and keyboard macros (`C-x (`, `C-x )`, `C-x e`).
+## What it has
+
+- **Emacs basics:** vanilla Emacs keybindings, kill ring, mark/region, undo/redo (`C-/`, `C-?`), universal argument (`C-u`), and keyboard macros (`C-x (`, `C-x )`, `C-x e`).
 - **Buffers and windows:** list/switch/kill buffers, and split/resize/balance windows (`C-x 2/3/o/0/1/^/{/}/+`).
 - **Search:** incremental search forward and backward (`C-s`/`C-r`, regex too) and query-replace.
 - **Dired**, including wdired.
@@ -42,18 +44,30 @@ Or just `cargo run --release`.
 
 ## Future plans
 
-Things I'd like to add. Help me out if you want:
+Things I'd like to add or improve. Help me out if you want:
 
+- Improve the things that are already implemented and make them work together
 - Async shell commands
 - `fd` + fido for fuzzy file finding
 - Grep mode (maybe wgrep too)
 - A simple `config.toml`
-- Magit (or vc) clone for simple git commands
+- A Magit (or vc) clone for simple git commands
+- A GUI (token$$$)
+
+## Not planned
+
+- An operating system
+- A game launcher
+- A music player or image viewer
+- A web browser
+- An RSS reader (I didn't even know Emacs had this until I saw Tsoding's videos)
+- A calendar
+- A window manager
 
 ## FAQ (nobody asked, but hey)
 
 **Why Rust?**
-If I'm gonna vibe code, I don't --need-- want to understand what's going on in my source code. So why not?
+If I'm gonna vibe code, I don't need to understand what's going on in my source code. So why not?
 
 **Why the name cemacs?**
 It's an Emacs clone, so c(lone)emacs. Also, "c" is the first letter of my name.
@@ -71,7 +85,7 @@ I create issues, you fix them. Or read the LLM-written `doded.md`, use your left
 No, it's too hard for me to implement (I don't have that many tokens), and it would become too much for me (the LLM). Maybe LSP.
 
 **How do I change themes?**
-Modus Vivendi and Modus Operandi are built in — try `M-x load-theme`. Want something else? Edit `theme.rs`, build it, and push it back if you want.
+Modus Vivendi and Modus Operandi are built in — try `M-x load-theme`. Want something else? Clone the repo, let an LLM change `theme.rs`, build it, and push it back if you want.
 
 **How do I add more prog modes?**
 Same as themes, but in `modes.rs`.
@@ -81,3 +95,10 @@ If the LLM can do it.
 
 **Will this project aim to replace GNU Emacs?**
 Haha, what are you talking about? Never, never, and never.
+
+**Why do you use Emacs instead of Vim?**
+My hands are too small to rest all my fingers on the home row, so Vim feels uncomfortable. I prefer pressing keys like a piano.
+
+## Emacs tips
+
+Remap Caps Lock to Ctrl. Bye-bye, Emacs pinky — now you only have to learn the piano keyboard.
