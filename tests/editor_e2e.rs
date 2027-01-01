@@ -1,15 +1,7 @@
+mod common;
+use common::type_str;
 use cemacs::editor::Editor;
 use cemacs::keymap::{Key, KeyStroke};
-
-fn type_str(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        if c == '\n' {
-            ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
-        } else {
-            ed.handle_key(KeyStroke::char(c));
-        }
-    }
-}
 
 #[test]
 fn basic_editing_kill_and_yank() {

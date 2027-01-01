@@ -1,3 +1,5 @@
+mod common;
+use common::type_chars as type_str;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,12 +30,6 @@ fn fd_available() -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
-}
-
-fn type_str(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        ed.handle_key(KeyStroke::char(c));
-    }
 }
 
 fn press_m_g_f(ed: &mut Editor) {

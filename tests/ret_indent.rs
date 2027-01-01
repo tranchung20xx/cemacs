@@ -1,3 +1,5 @@
+mod common;
+use common::type_chars as type_keys;
 use cemacs::editor::Editor;
 use cemacs::keymap::{Key, KeyStroke};
 use cemacs::modes::ModeId;
@@ -13,12 +15,6 @@ fn editor_with(mode: ModeId, content: &str, point: usize) -> Editor {
     buf.set_content(content);
     buf.point = point;
     ed
-}
-
-fn type_keys(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        ed.handle_key(KeyStroke::char(c));
-    }
 }
 
 #[test]

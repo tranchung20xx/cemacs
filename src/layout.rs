@@ -1,10 +1,12 @@
 use unicode_width::UnicodeWidthChar;
 
-/// A visual row inside one logical line (byte range in the line).
+use crate::buffer::Buffer;
+
+/// A visual row inside one logical line (char range in the line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowSpan {
-    pub start_byte: usize,
-    pub end_byte: usize,
+    pub start: usize,
+    pub end: usize,
 }
 
 /// Layout parameters shared by the renderer and window scrolling.
@@ -51,10 +53,11 @@ pub fn layout_line_rows(
     tab_width: usize,
     truncate: bool,
 ) -> Vec<RowSpan> {
+    let char_len = line.chars().count();
     if content_width == 0 {
         return vec![RowSpan {
-            start_byte: 0,
-            end_byte: line.len(),
+            start: 0,
+            end: char_len,
         }];
     }
     let tw = tab_width.max(1);
@@ -62,15 +65,15 @@ pub fn layout_line_rows(
     let mut row_start = 0usize;
     let mut col: u16 = 0;
 
-    for (idx, ch) in line.char_indices() {
+    for (idx, ch) in line.chars().enumerate() {
         let w = char_display_width(ch, col, tw);
         if col.saturating_add(w) > content_width {
             if truncate {
                 break;
             }
             rows.push(RowSpan {
-                start_byte: row_start,
-                end_byte: idx,
+                start: row_start,
+                end: idx,
             });
             row_start = idx;
             col = char_display_width(ch, 0, tw);
@@ -79,50 +82,91 @@ pub fn layout_line_rows(
         }
     }
     rows.push(RowSpan {
-        start_byte: row_start,
-        end_byte: line.len(),
+        start: row_start,
+        end: char_len,
     });
     rows
 }
 
-/// Index of the row containing byte `offset` in a logical line.
-pub fn row_index_for_byte(rows: &[RowSpan], offset: usize) -> usize {
+/// Index of the row containing char `offset` in a logical line.
+pub fn row_index_for_pos(rows: &[RowSpan], offset: usize) -> usize {
     for (i, r) in rows.iter().enumerate() {
-        if offset < r.end_byte {
+        if offset < r.end {
             return i;
         }
     }
     rows.len().saturating_sub(1)
 }
 
-/// Visual `(row_index, column)` of a byte offset within a logical line.
+/// Visual `(row_index, column)` of a char offset within a logical line.
 /// The column is the raw visual column (may exceed content_width in
 /// truncate mode; callers clamp for cursor drawing and use it for hscroll).
 pub fn point_visual_position(
     line: &str,
-    byte_in_line: usize,
+    pos_in_line: usize,
     content_width: u16,
     tab_width: usize,
     truncate: bool,
 ) -> (usize, u16) {
-    let byte = byte_in_line.min(line.len());
+    let char_len = line.chars().count();
+    let pos = pos_in_line.min(char_len);
     let rows = layout_line_rows(line, content_width, tab_width, truncate);
     let mut chosen = rows.len().saturating_sub(1);
     for (i, r) in rows.iter().enumerate() {
-        if byte < r.end_byte {
+        if pos < r.end {
             chosen = i;
             break;
         }
     }
-    if byte < rows[chosen].start_byte {
+    if pos < rows[chosen].start {
         // Clamp to row start for defensive safety.
         return (chosen, 0);
     }
-    let start = rows[chosen].start_byte;
+    let start = rows[chosen].start;
     let tw = tab_width.max(1);
     let mut col: u16 = 0;
-    for ch in line[start..byte].chars() {
+    for ch in line.chars().skip(start).take(pos - start) {
         col = col.saturating_add(char_display_width(ch, col, tw));
     }
     (chosen, col)
+}
+
+/// Slice a logical line from `buf` and split it into visual rows.
+pub fn layout_buffer_line(
+    buf: &Buffer,
+    line: usize,
+    view: &ViewMetrics,
+) -> (usize, String, Vec<RowSpan>) {
+    let (ls, le) = buf.text.line_range(line);
+    let text = buf.text.slice(ls, le);
+    let rows = layout_line_rows(&text, view.content_width, view.tab_width, view.truncate);
+    (ls, text, rows)
+}
+
+/// Char offset within `line` for display column `target_col` in `row`.
+pub fn pos_at_visual_col(
+    line: &str,
+    row: &RowSpan,
+    target_col: usize,
+    tab_width: usize,
+) -> usize {
+    let mut col: usize = 0;
+    let mut last_start = row.start;
+    let char_len = line.chars().count();
+    let end = row.end.min(char_len);
+    let start = row.start.min(end);
+    for (offset, ch) in line.chars().skip(start).take(end - start).enumerate() {
+        let abs = start + offset;
+        if col >= target_col {
+            return abs;
+        }
+        last_start = abs;
+        let w = char_display_width(ch, col.min(u16::MAX as usize) as u16, tab_width) as usize;
+        col = col.saturating_add(w);
+    }
+    if row.end >= char_len {
+        char_len
+    } else {
+        last_start
+    }
 }

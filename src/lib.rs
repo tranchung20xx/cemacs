@@ -21,6 +21,8 @@ pub mod minibuffer;
 pub mod modes;
 pub mod search;
 pub mod snippet;
+pub mod syntax;
+pub mod tags;
 pub mod terminal;
 pub mod theme;
 pub mod window;

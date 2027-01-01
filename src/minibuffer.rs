@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::buffer::GapBuffer;
+use crate::buffer::TextBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MinibufferMode {
@@ -33,6 +33,11 @@ pub enum MinibufferMode {
     FdFind,
     CommentPrefix,
     InsertSnippet,
+    ShellCommand,
+    AsyncShellCommand,
+    VisitTagsTable,
+    FindTag,
+    SelectTag,
 }
 
 impl MinibufferMode {
@@ -62,6 +67,11 @@ impl MinibufferMode {
         MinibufferMode::FdFind,
         MinibufferMode::CommentPrefix,
         MinibufferMode::InsertSnippet,
+        MinibufferMode::ShellCommand,
+        MinibufferMode::AsyncShellCommand,
+        MinibufferMode::VisitTagsTable,
+        MinibufferMode::FindTag,
+        MinibufferMode::SelectTag,
     ];
 
     /// Stable identifier used when persisting minibuffer history.
@@ -92,6 +102,11 @@ impl MinibufferMode {
             MinibufferMode::FdFind => "fd-find",
             MinibufferMode::CommentPrefix => "comment-prefix",
             MinibufferMode::InsertSnippet => "insert-snippet",
+            MinibufferMode::ShellCommand => "shell-command",
+            MinibufferMode::AsyncShellCommand => "async-shell-command",
+            MinibufferMode::VisitTagsTable => "visit-tags-table",
+            MinibufferMode::FindTag => "find-tag",
+            MinibufferMode::SelectTag => "select-tag",
         }
     }
 
@@ -109,6 +124,7 @@ impl MinibufferMode {
                 | MinibufferMode::DiredCreateDir
                 | MinibufferMode::DiredRename
                 | MinibufferMode::DiredCopy
+                | MinibufferMode::VisitTagsTable
         )
     }
 
@@ -147,6 +163,9 @@ impl MinibufferMode {
                 | MinibufferMode::GrepFind
                 | MinibufferMode::FindFileAtPoint
                 | MinibufferMode::CommentPrefix
+                | MinibufferMode::ShellCommand
+                | MinibufferMode::AsyncShellCommand
+                | MinibufferMode::FindTag
         )
     }
 
@@ -169,6 +188,8 @@ impl MinibufferMode {
                 | MinibufferMode::CommentPrefix
                 | MinibufferMode::InsertSnippet
                 | MinibufferMode::FdFind
+                | MinibufferMode::VisitTagsTable
+                | MinibufferMode::SelectTag
         )
     }
 }
@@ -189,11 +210,24 @@ impl CompletionCandidate {
     }
 }
 
+/// Cycle `idx` through `0..len`, returning `idx` unchanged when empty.
+pub(crate) fn rotated_index(idx: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        idx
+    } else if forward {
+        (idx + 1) % len
+    } else if idx == 0 {
+        len - 1
+    } else {
+        idx - 1
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Minibuffer {
     pub mode: MinibufferMode,
     pub prompt: String,
-    pub input: GapBuffer,
+    pub input: TextBuffer,
     pub point: usize,
     pub history_idx: Option<usize>,
     pub saved_input: String,
@@ -209,8 +243,8 @@ pub struct Minibuffer {
 
 impl Minibuffer {
     pub fn new(mode: MinibufferMode, prompt: impl Into<String>, initial: &str) -> Self {
-        let input = GapBuffer::from_str(initial);
-        let point = input.len();
+        let input = TextBuffer::from_str(initial);
+        let point = input.len_chars();
         Self {
             mode,
             prompt: prompt.into(),
@@ -231,8 +265,8 @@ impl Minibuffer {
     }
 
     pub fn set_value(&mut self, val: &str) {
-        self.input = GapBuffer::from_str(val);
-        self.point = self.input.len();
+        self.input = TextBuffer::from_str(val);
+        self.point = self.input.len_chars();
     }
 
     pub fn set_candidates(&mut self, cands: Vec<CompletionCandidate>) {
@@ -245,45 +279,37 @@ impl Minibuffer {
     }
 
     pub fn rotate_next(&mut self) {
-        if !self.candidates.is_empty() {
-            self.selected_idx = (self.selected_idx + 1) % self.candidates.len();
-        }
+        self.selected_idx = rotated_index(self.selected_idx, self.candidates.len(), true);
     }
 
     pub fn rotate_prev(&mut self) {
-        if !self.candidates.is_empty() {
-            if self.selected_idx == 0 {
-                self.selected_idx = self.candidates.len() - 1;
-            } else {
-                self.selected_idx -= 1;
-            }
-        }
+        self.selected_idx = rotated_index(self.selected_idx, self.candidates.len(), false);
     }
 
     pub fn insert_str(&mut self, s: &str) {
         self.input.insert(self.point, s);
-        self.point += s.len();
+        self.point += s.chars().count();
     }
 
     pub fn delete_backward(&mut self) {
         if self.point > 0 {
-            let prev = self.input.prev_char_boundary(self.point);
+            let prev = self.point - 1;
             self.input.delete(prev, self.point);
             self.point = prev;
         }
     }
 
     pub fn delete_forward(&mut self) {
-        if self.point < self.input.len() {
-            let next = self.input.next_char_boundary(self.point);
-            self.input.delete(self.point, next);
+        if self.point < self.input.len_chars() {
+            self.input.delete(self.point, self.point + 1);
         }
     }
 
     pub fn kill_to_end(&mut self) -> String {
-        if self.point < self.input.len() {
-            let killed = self.input.slice_to_string(self.point, self.input.len());
-            self.input.delete(self.point, self.input.len());
+        let len = self.input.len_chars();
+        if self.point < len {
+            let killed = self.input.slice(self.point, len);
+            self.input.delete(self.point, len);
             killed
         } else {
             String::new()
@@ -291,11 +317,11 @@ impl Minibuffer {
     }
 
     pub fn backward_char(&mut self) {
-        self.point = self.input.prev_char_boundary(self.point);
+        self.point = self.point.saturating_sub(1);
     }
 
     pub fn forward_char(&mut self) {
-        self.point = self.input.next_char_boundary(self.point);
+        self.point = (self.point + 1).min(self.input.len_chars());
     }
 
     pub fn forward_word(&mut self) {
@@ -310,7 +336,7 @@ impl Minibuffer {
         let start = self.point;
         let end = crate::buffer::word_end(&self.input, start);
         if end > start {
-            let killed = self.input.slice_to_string(start, end);
+            let killed = self.input.slice(start, end);
             self.input.delete(start, end);
             self.point = start;
             killed
@@ -324,12 +350,12 @@ impl Minibuffer {
     }
 
     pub fn end_of_line(&mut self) {
-        self.point = self.input.len();
+        self.point = self.input.len_chars();
     }
 
     /// True when Backspace should delete an entire path segment instead of one char.
     pub fn should_backspace_updir(&self) -> bool {
-        if !self.mode.is_path_mode() || self.point != self.input.len() || self.point == 0 {
+        if !self.mode.is_path_mode() || self.point != self.input.len_chars() || self.point == 0 {
             return false;
         }
         let val = self.value();
@@ -350,10 +376,10 @@ impl Minibuffer {
             return false;
         }
         let val = self.value();
-        let before = &val[..self.point.min(val.len())];
-        let trimmed = before.strip_suffix('/').unwrap_or(before);
+        let before: String = val.chars().take(self.point).collect();
+        let trimmed = before.strip_suffix('/').unwrap_or(&before);
         if let Some(slash) = trimmed.rfind('/') {
-            let new_end = slash + 1;
+            let new_end = trimmed[..slash + 1].chars().count();
             self.input.delete(new_end, self.point);
             self.point = new_end;
             true
@@ -366,7 +392,7 @@ impl Minibuffer {
         let end = self.point;
         let start = crate::buffer::word_start(&self.input, end);
         if start < end {
-            let killed = self.input.slice_to_string(start, end);
+            let killed = self.input.slice(start, end);
             self.input.delete(start, end);
             self.point = start;
             killed
@@ -534,14 +560,20 @@ pub fn flex_score(query: &str, candidate: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
+    let mut prev = Vec::new();
+    let mut cur = Vec::new();
     if query.is_ascii() && candidate.is_ascii() {
         let q = query.to_ascii_lowercase().into_bytes();
-        let mut prev = Vec::new();
-        let mut cur = Vec::new();
-        flex_score_ascii(&q, candidate.as_bytes(), &mut prev, &mut cur)
+        flex_score_tokens(&q, candidate.as_bytes(), candidate.len(), &mut prev, &mut cur)
     } else {
-        flex_score_unicode(query, candidate)
+        let q = lower_chars(query);
+        let c = lower_chars(candidate);
+        flex_score_tokens(&q, &c, candidate.chars().count(), &mut prev, &mut cur)
     }
+}
+
+fn lower_chars(s: &str) -> Vec<char> {
+    s.chars().flat_map(|c| c.to_lowercase()).collect()
 }
 
 const FLEX_BASE: i32 = 10;
@@ -566,11 +598,37 @@ fn flex_match_bonus(j: usize, boundary_prev: bool) -> i32 {
     bonus
 }
 
-/// ASCII fast path. `q` must already be ASCII-lowercased. Reuses `prev` and
-/// `cur` scratch buffers across candidates.
-fn flex_score_ascii(
-    q: &[u8],
-    candidate: &[u8],
+trait FlexToken: Copy + PartialEq {
+    /// Lowercase a raw token; inputs that are already lowercased return self.
+    fn lowered(self) -> Self;
+    fn boundary(self) -> bool;
+}
+
+impl FlexToken for u8 {
+    fn lowered(self) -> Self {
+        self.to_ascii_lowercase()
+    }
+    fn boundary(self) -> bool {
+        flex_is_boundary(self as char)
+    }
+}
+
+impl FlexToken for char {
+    fn lowered(self) -> Self {
+        self
+    }
+    fn boundary(self) -> bool {
+        flex_is_boundary(self)
+    }
+}
+
+/// Shared DP scorer. `q` is already lowercased; tokens compare via
+/// `lowered()` so the ASCII byte path avoids allocating lowercased strings.
+/// Reuses `prev` and `cur` scratch buffers across candidates.
+fn flex_score_tokens<T: FlexToken>(
+    q: &[T],
+    candidate: &[T],
+    score_len: usize,
     prev: &mut Vec<i32>,
     cur: &mut Vec<i32>,
 ) -> Option<i32> {
@@ -580,8 +638,8 @@ fn flex_score_ascii(
     }
     // Cheap ordered-subsequence prefilter before running the DP.
     let mut qi = 0usize;
-    for &b in candidate {
-        if qi < q.len() && b.to_ascii_lowercase() == q[qi] {
+    for token in candidate {
+        if qi < q.len() && token.lowered() == q[qi] {
             qi += 1;
         }
     }
@@ -592,9 +650,8 @@ fn flex_score_ascii(
     prev.clear();
     prev.resize(m, FLEX_NEG);
     for j in 0..m {
-        let cb = candidate[j].to_ascii_lowercase();
-        if cb == q[0] {
-            let boundary = j > 0 && flex_is_boundary(candidate[j - 1] as char);
+        if candidate[j].lowered() == q[0] {
+            let boundary = j > 0 && candidate[j - 1].boundary();
             prev[j] = flex_match_bonus(j, boundary) - FLEX_GAP_PENALTY * j as i32;
         }
     }
@@ -614,7 +671,7 @@ fn flex_score_ascii(
                     }
                 }
             }
-            if candidate[j].to_ascii_lowercase() != qc {
+            if candidate[j].lowered() != qc {
                 continue;
             }
             let mut best = FLEX_NEG;
@@ -628,7 +685,7 @@ fn flex_score_ascii(
                 }
             }
             if best != FLEX_NEG {
-                let boundary = j > 0 && flex_is_boundary(candidate[j - 1] as char);
+                let boundary = j > 0 && candidate[j - 1].boundary();
                 cur[j] = best + flex_match_bonus(j, boundary);
             }
         }
@@ -636,63 +693,7 @@ fn flex_score_ascii(
     }
 
     let best = prev.iter().copied().max().filter(|&s| s != FLEX_NEG)?;
-    Some(best - m as i32)
-}
-
-fn flex_score_unicode(query: &str, candidate: &str) -> Option<i32> {
-    let q_chars: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
-    let c_chars: Vec<char> = candidate.chars().flat_map(|c| c.to_lowercase()).collect();
-    if q_chars.len() > c_chars.len() {
-        return None;
-    }
-
-    let m = c_chars.len();
-    let mut prev = vec![FLEX_NEG; m];
-    for j in 0..m {
-        if c_chars[j] == q_chars[0] {
-            let boundary = j > 0 && flex_is_boundary(c_chars[j - 1]);
-            prev[j] = flex_match_bonus(j, boundary) - FLEX_GAP_PENALTY * j as i32;
-        }
-    }
-
-    for &qc in q_chars.iter().skip(1) {
-        let mut cur = vec![FLEX_NEG; m];
-        // Best `prev[k] - GAP_PENALTY * (j - k - 1)` for `k < j`:
-        // rewrite as `(prev[k] + GAP_PENALTY * k) - GAP_PENALTY * (j - 1)`.
-        let mut best_prev = FLEX_NEG;
-        for j in 0..m {
-            if j > 0 {
-                let k = j - 1;
-                if prev[k] != FLEX_NEG {
-                    let candidate_score = prev[k] + FLEX_GAP_PENALTY * k as i32;
-                    if candidate_score > best_prev {
-                        best_prev = candidate_score;
-                    }
-                }
-            }
-            if c_chars[j] != qc {
-                continue;
-            }
-            let mut best = FLEX_NEG;
-            if best_prev != FLEX_NEG {
-                best = best_prev - FLEX_GAP_PENALTY * (j - 1) as i32;
-            }
-            if j > 0 && prev[j - 1] != FLEX_NEG {
-                let adjacent = prev[j - 1] + FLEX_CONSECUTIVE_BONUS;
-                if adjacent > best {
-                    best = adjacent;
-                }
-            }
-            if best != FLEX_NEG {
-                let boundary = j > 0 && flex_is_boundary(c_chars[j - 1]);
-                cur[j] = best + flex_match_bonus(j, boundary);
-            }
-        }
-        prev = cur;
-    }
-
-    let best = prev.into_iter().max().filter(|&s| s != FLEX_NEG)?;
-    Some(best - candidate.chars().count() as i32)
+    Some(best - score_len as i32)
 }
 
 pub fn flex_filter(query: &str, items: Vec<CompletionCandidate>) -> Vec<CompletionCandidate> {
@@ -700,6 +701,7 @@ pub fn flex_filter(query: &str, items: Vec<CompletionCandidate>) -> Vec<Completi
         return items;
     }
     let ascii_query = query.is_ascii().then(|| query.to_ascii_lowercase().into_bytes());
+    let mut lower_query: Option<Vec<char>> = None;
     let mut prev = Vec::new();
     let mut cur = Vec::new();
     let mut scored: Vec<(i32, usize, CompletionCandidate)> = items
@@ -708,40 +710,24 @@ pub fn flex_filter(query: &str, items: Vec<CompletionCandidate>) -> Vec<Completi
         .filter_map(|(idx, cand)| {
             let score = if let Some(q) = ascii_query.as_deref() {
                 if cand.display.is_ascii() {
-                    flex_score_ascii(q, cand.display.as_bytes(), &mut prev, &mut cur)
+                    flex_score_tokens(q, cand.display.as_bytes(), cand.display.len(), &mut prev, &mut cur)
                 } else {
-                    flex_score_unicode(query, &cand.display)
+                    let lq = lower_query.get_or_insert_with(|| lower_chars(query));
+                    let c = lower_chars(&cand.display);
+                    let n = cand.display.chars().count();
+                    flex_score_tokens(lq.as_slice(), &c, n, &mut prev, &mut cur)
                 }
             } else {
-                flex_score_unicode(query, &cand.display)
+                let lq = lower_query.get_or_insert_with(|| lower_chars(query));
+                let c = lower_chars(&cand.display);
+                let n = cand.display.chars().count();
+                flex_score_tokens(lq.as_slice(), &c, n, &mut prev, &mut cur)
             };
             score.map(|s| (s, idx, cand))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, _, c)| c).collect()
-}
-
-pub fn longest_common_prefix(items: &[String]) -> String {
-    let Some(first) = items.first() else {
-        return String::new();
-    };
-    let mut prefix = first.clone();
-    for item in &items[1..] {
-        let mut len = 0;
-        for (a, b) in prefix.chars().zip(item.chars()) {
-            if a == b {
-                len += a.len_utf8();
-            } else {
-                break;
-            }
-        }
-        prefix.truncate(len);
-        if prefix.is_empty() {
-            break;
-        }
-    }
-    prefix
 }
 
 pub fn complete_path_fido(

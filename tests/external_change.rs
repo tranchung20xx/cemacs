@@ -1,3 +1,5 @@
+mod common;
+use common::type_str;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use cemacs::editor::Editor;
-use cemacs::keymap::{Key, KeyStroke};
+use cemacs::keymap::KeyStroke;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -19,16 +21,6 @@ fn temp_dir(label: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn type_str(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        if c == '\n' {
-            ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
-        } else {
-            ed.handle_key(KeyStroke::char(c));
-        }
-    }
 }
 
 #[test]

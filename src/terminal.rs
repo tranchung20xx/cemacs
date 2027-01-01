@@ -47,10 +47,6 @@ impl<W: Write> AnsiBackend<W> {
         &self.out
     }
 
-    pub fn into_inner(self) -> W {
-        self.out
-    }
-
     pub fn write_enter(&mut self) -> io::Result<()> {
         // Alternate screen, enable kitty keyboard protocol flags 1|4
         // (disambiguate escape codes + report alternate keys) and xterm

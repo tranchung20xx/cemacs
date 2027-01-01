@@ -22,7 +22,6 @@
     grep mode(maybe also wgrep)
     simple config.toml
     magit(or vc) clone for simple git command
-    gui(token$$$)
 
 - Not planed
     operating system
@@ -59,7 +58,7 @@
         just like for themes but now is modes.rs
 
     - will it has gui?
-        if the llm can do that
+        no, this project is TUI-only
 
     - will this project aim to replace gnu emacs?
         haha, wtf are u talking about, never, never and never
@@ -67,5 +66,8 @@
     - why i use emacs, not vim?
         my hand little big to sit all the fingers on the home rows, so use vim make me feel not conformable, i prefer press like aan pino
 
-- Well, emacs tips
+    - is this editor fast?
+        idk, but i will try with help of super fk sqlite.c file for tuning performance
+
+- Well, let have some emacs tips
     - remap caps to ctrl, bye bye emacs pinky, now u only has to learn pianokey board

@@ -60,22 +60,6 @@ impl Window {
         }
     }
 
-    fn line_layout(
-        buf: &mut Buffer,
-        line: usize,
-        view: &ViewMetrics,
-    ) -> (usize, Vec<RowSpan>) {
-        let (ls, le) = buf.text.line_range(line);
-        let text = buf.text.slice_to_string(ls, le);
-        let rows = layout::layout_line_rows(
-            &text,
-            view.content_width,
-            view.tab_width,
-            view.truncate,
-        );
-        (ls, rows)
-    }
-
     /// Return the absolute byte offset of the row `remaining` visual rows
     /// above `(point_line, point_row)`, clamped at the start of the buffer.
     fn visual_row_byte_above(
@@ -88,17 +72,17 @@ impl Window {
         view: &ViewMetrics,
     ) -> usize {
         if point_row >= remaining {
-            return point_ls + point_rows[point_row - remaining].start_byte;
+            return point_ls + point_rows[point_row - remaining].start;
         }
         remaining -= point_row;
         let mut line = point_line;
         while line > 0 {
             line -= 1;
-            let (ls, rows) = Self::line_layout(buf, line, view);
+            let (ls, _, rows) = layout::layout_buffer_line(buf, line, view);
             let rlen = rows.len();
             if remaining <= rlen {
                 let idx = rlen - remaining;
-                return ls + rows[idx].start_byte;
+                return ls + rows[idx].start;
             }
             remaining -= rlen;
         }
@@ -110,15 +94,8 @@ impl Window {
         point: usize,
         view: &ViewMetrics,
     ) -> (usize, usize, usize, Vec<RowSpan>, u16) {
-        let line = buf.text.byte_to_line(point);
-        let (ls, le) = buf.text.line_range(line);
-        let text = buf.text.slice_to_string(ls, le);
-        let rows = layout::layout_line_rows(
-            &text,
-            view.content_width,
-            view.tab_width,
-            view.truncate,
-        );
+        let line = buf.text.pos_to_line(point);
+        let (ls, text, rows) = layout::layout_buffer_line(buf, line, view);
         let (row, col) = layout::point_visual_position(
             &text,
             point.saturating_sub(ls),
@@ -134,7 +111,7 @@ impl Window {
             self.hscroll = 0;
             return;
         }
-        let point = point.min(buf.text.len());
+        let point = point.min(buf.text.len_chars());
         let (_, _, _, _, col) = Self::point_visual_info(buf, point, view);
         let cw = view.content_width as usize;
         if cw == 0 {
@@ -155,19 +132,19 @@ impl Window {
         if h == 0 || view.content_width == 0 {
             return;
         }
-        let max_len = buf.text.len();
+        let max_len = buf.text.len_chars();
         let top = buf.pin(self.top_pin).min(max_len);
         buf.set_pin(self.top_pin, top);
         let point = point.min(max_len);
 
-        let top_line = buf.text.byte_to_line(top);
-        let (top_lines_start, top_rows) = Self::line_layout(buf, top_line, view);
+        let top_line = buf.text.pos_to_line(top);
+        let (top_lines_start, _, top_rows) = layout::layout_buffer_line(buf, top_line, view);
         let top_off = top.saturating_sub(top_lines_start);
-        let top_row_idx = layout::row_index_for_byte(&top_rows, top_off);
+        let top_row_idx = layout::row_index_for_pos(&top_rows, top_off);
 
         let (point_line, point_row, point_ls, point_rows, _point_col) =
             Self::point_visual_info(buf, point, view);
-        let point_row_byte = point_ls + point_rows[point_row].start_byte;
+        let point_row_byte = point_ls + point_rows[point_row].start;
 
         let visible = if point_row_byte < top || point < top {
             false
@@ -181,7 +158,7 @@ impl Window {
                     below = true;
                     break;
                 }
-                let (_, rows) = Self::line_layout(buf, line, view);
+                let (_, _, rows) = layout::layout_buffer_line(buf, line, view);
                 dist += rows.len();
             }
             !below && dist < h && dist + point_row < h
@@ -209,7 +186,7 @@ impl Window {
         if h == 0 || view.content_width == 0 {
             return;
         }
-        let point = point.min(buf.text.len());
+        let point = point.min(buf.text.len_chars());
         let (point_line, point_row, point_ls, point_rows, _) =
             Self::point_visual_info(buf, point, view);
         let rows_before = match mode % 3 {

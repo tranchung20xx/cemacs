@@ -9,10 +9,11 @@ pub fn indentation_for_newline(
     tab_width: usize,
     indent_tabs_mode: bool,
 ) -> String {
-    let mut point = point_in_line.min(line.len());
-    while point > 0 && !line.is_char_boundary(point) {
-        point -= 1;
-    }
+    let point = line
+        .char_indices()
+        .nth(point_in_line)
+        .map(|(i, _)| i)
+        .unwrap_or(line.len());
     let before = &line[..point];
     let after = &line[point..];
 
@@ -27,7 +28,17 @@ pub fn indentation_for_newline(
 
     let mut indent = leading.to_string();
     match mode {
-        ModeId::Rust | ModeId::C | ModeId::Go | ModeId::Java | ModeId::Json => {
+        ModeId::Rust
+        | ModeId::C
+        | ModeId::Cpp
+        | ModeId::CSharp
+        | ModeId::Go
+        | ModeId::Java
+        | ModeId::JavaScript
+        | ModeId::TypeScript
+        | ModeId::Php
+        | ModeId::Css
+        | ModeId::Json => {
             if ends_with_opener(before.trim_end()) {
                 indent.push_str(&indent_unit(tab_width, indent_tabs_mode));
             }

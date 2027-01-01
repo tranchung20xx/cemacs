@@ -1,4 +1,4 @@
-pub mod gap;
+pub mod text;
 pub mod undo;
 
 use std::fs;
@@ -6,20 +6,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub use gap::GapBuffer;
+pub use text::{TextBuffer, str_byte_to_char, str_char_to_byte};
 pub use undo::{UndoEdit, UndoLog};
 
 /// Move forward to the end of the next alphanumeric word, matching Emacs
 /// `forward-word` / minibuffer word movement.
-pub fn word_end(text: &GapBuffer, mut pos: usize) -> usize {
-    let len = text.len();
+pub fn word_end(text: &TextBuffer, mut pos: usize) -> usize {
+    let len = text.len_chars();
     while pos < len {
         if let Some(c) = text.char_at(pos)
             && c.is_alphanumeric()
         {
             break;
         }
-        pos = text.next_char_boundary(pos);
+        pos += 1;
     }
     while pos < len {
         if let Some(c) = text.char_at(pos)
@@ -27,35 +27,34 @@ pub fn word_end(text: &GapBuffer, mut pos: usize) -> usize {
         {
             break;
         }
-        pos = text.next_char_boundary(pos);
+        pos += 1;
     }
     pos
 }
 
 /// Move backward to the start of the previous alphanumeric word.
-pub fn word_start(text: &GapBuffer, mut pos: usize) -> usize {
+pub fn word_start(text: &TextBuffer, mut pos: usize) -> usize {
     while pos > 0 {
-        let prev = text.prev_char_boundary(pos);
-        if let Some(c) = text.char_at(prev)
+        if let Some(c) = text.char_before(pos)
             && c.is_alphanumeric()
         {
             break;
         }
-        pos = prev;
+        pos -= 1;
     }
     while pos > 0 {
-        let prev = text.prev_char_boundary(pos);
-        if let Some(c) = text.char_at(prev)
+        if let Some(c) = text.char_before(pos)
             && !c.is_alphanumeric()
         {
             break;
         }
-        pos = prev;
+        pos -= 1;
     }
     pos
 }
 
-use crate::modes::{LexState, ModeId, Span};
+use crate::modes::{ModeId, Span};
+use crate::syntax::SyntaxState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferId(pub usize);
@@ -150,10 +149,12 @@ pub enum Eol {
     CrLf,
 }
 
+/// Number of lines between cached syntect parser-state checkpoints.
+pub const SYNTAX_CHECKPOINT_INTERVAL: usize = 64;
+
 #[derive(Debug, Clone)]
 struct CachedLineSyntax {
     spans: Vec<Span>,
-    next_state: LexState,
 }
 
 #[derive(Debug, Clone)]
@@ -161,7 +162,7 @@ pub struct Buffer {
     pub id: BufferId,
     pub name: String,
     pub path: Option<PathBuf>,
-    pub text: GapBuffer,
+    pub text: TextBuffer,
     pub point: usize,
     pub mark: Option<usize>,
     pub mark_active: bool,
@@ -188,10 +189,17 @@ pub struct Buffer {
     /// `saved_state_id` to compute `modified`.
     state_id: u64,
     saved_state_id: u64,
-    /// Cached highlight spans per logical line plus the lexer state leaving
-    /// that line; a prefix of the vec is always valid after an edit.
-    syntax_cache: Vec<Option<CachedLineSyntax>>,
+    /// Cached highlight spans per logical line; a prefix of the vec is always
+    /// valid after an edit.
+    syntax_cache: Vec<CachedLineSyntax>,
+    /// Syntect state entering every `SYNTAX_CHECKPOINT_INTERVAL`-th line.
+    syntax_checkpoints: Vec<(usize, SyntaxState)>,
+    /// State entering line `syntax_cache.len()` while the cache is sequential.
+    syntax_frontier: Option<SyntaxState>,
     syntax_mode: ModeId,
+    /// Full-buffer string used by isearch/query-replace, built lazily and
+    /// cleared on edits/mode/content replacement.
+    search_snapshot: Option<String>,
 }
 
 impl Buffer {
@@ -200,7 +208,7 @@ impl Buffer {
             id,
             name: name.into(),
             path: None,
-            text: GapBuffer::new(),
+            text: TextBuffer::new(),
             point: 0,
             mark: None,
             mark_active: false,
@@ -222,7 +230,10 @@ impl Buffer {
             state_id: 0,
             saved_state_id: 0,
             syntax_cache: Vec::new(),
+            syntax_checkpoints: Vec::new(),
+            syntax_frontier: None,
             syntax_mode: ModeId::Fundamental,
+            search_snapshot: None,
         }
     }
 
@@ -250,9 +261,9 @@ impl Buffer {
         let mode = crate::modes::detect_mode(Some(path), &normalized);
         let mut buf = Self::new(id, name);
         buf.path = Some(path.to_path_buf());
-        buf.text = GapBuffer::from_str(&normalized);
+        buf.text = TextBuffer::from_str(&normalized);
         buf.eol = eol;
-        buf.major_mode = mode;
+        buf.set_major_mode(mode);
         buf.file_stamp = stamp;
         buf.modified = false;
         buf.undo.clear();
@@ -268,20 +279,43 @@ impl Buffer {
     }
 
     pub fn save_to(&mut self, path: &Path) -> io::Result<usize> {
-        let content = self.text.to_string();
-        let bytes = if self.eol == Eol::CrLf {
-            content.replace('\n', "\r\n").into_bytes()
-        } else {
-            content.as_bytes().to_vec()
-        };
-        let len = bytes.len();
-        crate::fsutil::atomic_write(path, &bytes)?;
+        let eol = self.eol;
+        let mut len = 0usize;
+        let mut crlf_buf = String::new();
+        crate::fsutil::atomic_write_with(path, |out| {
+            for chunk in self.text.chunks() {
+                if eol == Eol::CrLf {
+                    if !chunk.contains('\n') {
+                        out.write_all(chunk.as_bytes())?;
+                        len += chunk.len();
+                    } else {
+                        crlf_buf.clear();
+                        for part in chunk.split_inclusive('\n') {
+                            if let Some(stripped) = part.strip_suffix('\n') {
+                                crlf_buf.push_str(stripped);
+                                crlf_buf.push_str("\r\n");
+                            } else {
+                                crlf_buf.push_str(part);
+                            }
+                        }
+                        out.write_all(crlf_buf.as_bytes())?;
+                        len += crlf_buf.len();
+                    }
+                } else {
+                    out.write_all(chunk.as_bytes())?;
+                    len += chunk.len();
+                }
+            }
+            Ok(())
+        })?;
         self.path = Some(path.to_path_buf());
         self.file_stamp = file_stamp(path);
         self.modified = false;
         self.saved_state_id = self.state_id;
         self.disk_conflict = false;
-        self.major_mode = crate::modes::detect_mode(Some(path), &content);
+        let first_line = self.text.line_text(0);
+        let mode = crate::modes::detect_mode(Some(path), &first_line);
+        self.set_major_mode(mode);
         Ok(len)
     }
 
@@ -295,15 +329,14 @@ impl Buffer {
         self.text = fresh.text;
         self.eol = fresh.eol;
         self.file_stamp = fresh.file_stamp;
-        self.major_mode = fresh.major_mode;
+        self.set_major_mode(fresh.major_mode);
         self.modified = false;
         self.disk_conflict = false;
         self.state_id = 0;
         self.saved_state_id = 0;
         self.undo = UndoLog::new();
-        self.syntax_cache.clear();
-        self.syntax_mode = self.major_mode;
-        let len = self.text.len();
+        self.clear_syntax_cache();
+        let len = self.text.len_chars();
         self.point = self.point.min(len);
         if let Some(m) = self.mark.as_mut() {
             *m = (*m).min(len);
@@ -322,7 +355,7 @@ impl Buffer {
     }
 
     pub fn set_content(&mut self, text: &str) {
-        self.text = GapBuffer::from_str(text);
+        self.text = TextBuffer::from_str(text);
         self.point = 0;
         self.mark = None;
         self.mark_active = false;
@@ -337,7 +370,7 @@ impl Buffer {
     }
 
     pub fn alloc_pin(&mut self, pos: usize) -> PinId {
-        let pos = pos.min(self.text.len());
+        let pos = pos.min(self.text.len_chars());
         if let Some(idx) = self.free_pins.pop() {
             self.pins[idx] = Some(pos);
             PinId(idx)
@@ -372,78 +405,127 @@ impl Buffer {
             self.pins.get(id.0).is_some_and(|p| p.is_some()),
             "set_pin: pin is not live"
         );
-        let pos = pos.min(self.text.len());
+        let pos = pos.min(self.text.len_chars());
         if let Some(slot) = self.pins.get_mut(id.0) {
             *slot = Some(pos);
+        }
+    }
+
+    /// Change the major mode, invalidating cached syntax spans/states when
+    /// the mode actually changes.
+    pub fn set_major_mode(&mut self, mode: ModeId) {
+        if self.major_mode != mode {
+            self.major_mode = mode;
+            self.clear_syntax_cache();
         }
     }
 
     /// Discard all cached syntax states (call after replacing text or mode).
     pub fn clear_syntax_cache(&mut self) {
         self.syntax_cache.clear();
+        self.syntax_checkpoints.clear();
+        self.syntax_frontier = None;
         self.syntax_mode = self.major_mode;
+        self.search_snapshot = None;
+    }
+
+    /// Cached full-buffer text for search/query-replace; rebuilt after edits.
+    pub fn search_text_snapshot(&mut self) -> &str {
+        if self.search_snapshot.is_none() {
+            self.search_snapshot = Some(self.text.to_string());
+        }
+        self.search_snapshot.as_deref().unwrap()
     }
 
     /// Invalidate cached syntax after a text edit starting at `pos`.
     fn invalidate_syntax_from(&mut self, pos: usize) {
-        let line = self.text.byte_to_line(pos.min(self.text.len()));
+        let line = self.text.pos_to_line(pos.min(self.text.len_chars()));
         self.syntax_cache.truncate(line);
+        self.syntax_checkpoints.retain(|(idx, _)| *idx <= line);
+        self.syntax_frontier = None;
+        self.search_snapshot = None;
+    }
+
+    /// Reconstruct the syntect state entering `target_line` from the nearest
+    /// checkpoint, parsing at most one checkpoint interval.
+    fn reconstruct_syntax_state(&self, target_line: usize) -> SyntaxState {
+        if target_line == 0 {
+            return SyntaxState::default_for_mode(self.major_mode);
+        }
+        let (start_line, mut state) = self
+            .syntax_checkpoints
+            .iter()
+            .rev()
+            .find(|(idx, _)| *idx <= target_line)
+            .map(|(idx, state)| (*idx, state.clone()))
+            .unwrap_or_else(|| (0, SyntaxState::default_for_mode(self.major_mode)));
+        if start_line == target_line {
+            return state;
+        }
+        let mut line_buf = String::new();
+        for line_idx in start_line..target_line {
+            let chars = self.text.append_line_into(line_idx, &mut line_buf);
+            if !line_buf.ends_with('\n') {
+                line_buf.push('\n');
+            }
+            let (_, next_state) =
+                crate::syntax::highlight_line_prepared(self.major_mode, &line_buf, chars, state);
+            state = next_state;
+        }
+        state
     }
 
     /// Make sure cached syntax spans exist through logical line `line`.
     fn ensure_syntax_through(&mut self, line: usize) {
         if self.syntax_mode != self.major_mode {
-            self.syntax_cache.clear();
-            self.syntax_mode = self.major_mode;
+            self.clear_syntax_cache();
         }
         let line = line.min(self.text.line_count().saturating_sub(1));
+        if self.syntax_cache.len() > line {
+            return;
+        }
+        let mut state = match self.syntax_frontier.take() {
+            Some(frontier) => frontier,
+            None => self.reconstruct_syntax_state(self.syntax_cache.len()),
+        };
+        let mut line_buf = String::new();
         while self.syntax_cache.len() <= line {
             let line_idx = self.syntax_cache.len();
-            let state = if line_idx == 0 {
-                LexState::default()
-            } else {
-                self.syntax_cache[line_idx - 1]
-                    .as_ref()
-                    .map(|c| c.next_state)
-                    .unwrap_or_default()
-            };
-            let text = self.text.line_text(line_idx);
-            let (spans, next_state) =
-                crate::modes::highlight_line(self.major_mode, &text, state);
-            self.syntax_cache.push(Some(CachedLineSyntax { spans, next_state }));
+            if line_idx % SYNTAX_CHECKPOINT_INTERVAL == 0
+                && self.syntax_checkpoints.last().map(|(i, _)| *i) != Some(line_idx)
+            {
+                self.syntax_checkpoints.push((line_idx, state.clone()));
+            }
+            let chars = self.text.append_line_into(line_idx, &mut line_buf);
+            if !line_buf.ends_with('\n') {
+                line_buf.push('\n');
+            }
+            let (spans, next_state) = crate::syntax::highlight_line_prepared(
+                self.major_mode,
+                &line_buf,
+                chars,
+                state,
+            );
+            self.syntax_cache.push(CachedLineSyntax { spans });
+            state = next_state;
         }
+        self.syntax_frontier = Some(state);
     }
 
     /// Return cached highlight spans for logical line `line`, filling the
-    /// cache lazily from the last valid line. Uses the same per-line lexer as
-    /// before but avoids re-highlighting unchanged lines every frame.
+    /// cache lazily from the last valid line with syntect's per-line parser
+    /// state so unchanged lines are not re-highlighted every frame.
     pub fn syntax_spans_at(&mut self, line: usize) -> &[Span] {
         self.ensure_syntax_through(line);
         let line = line.min(self.text.line_count().saturating_sub(1));
-        self.syntax_cache[line]
-            .as_ref()
-            .map(|c| c.spans.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Return the lexer state entering logical line `line`.
-    pub fn syntax_state_at(&mut self, line: usize) -> LexState {
-        if line == 0 {
-            return LexState::default();
-        }
-        self.ensure_syntax_through(line - 1);
-        let prev = line.min(self.text.line_count().saturating_sub(1)).saturating_sub(1);
-        self.syntax_cache[prev]
-            .as_ref()
-            .map(|c| c.next_state)
-            .unwrap_or_default()
+        self.syntax_cache[line].spans.as_slice()
     }
 
     pub fn insert(&mut self, pos: usize, s: &str, coalesce: bool) {
         if self.read_only || s.is_empty() {
             return;
         }
-        let pos = pos.min(self.text.len());
+        let pos = pos.min(self.text.len_chars());
         let pre_point = self.point;
         let pre_mark = self.mark;
         let pre_mark_active = self.mark_active;
@@ -463,7 +545,7 @@ impl Buffer {
             coalesce,
         );
         self.modified = self.state_id != self.saved_state_id;
-        let inserted = s.len();
+        let inserted = s.chars().count();
         if let Some(m) = self.mark.as_mut() {
             shift_for_insert(m, pos, inserted);
         }
@@ -471,14 +553,14 @@ impl Buffer {
         adjust_pins_for_insert(&mut self.pins, pos, inserted);
     }
 
-    /// Replace a same-byte-length range without touching undo, state id,
+    /// Replace a same-char-length range without touching undo, state id,
     /// point, mark, or pins. Used for display-only in-place updates such as
     /// a dired mark column.
     pub fn replace_in_place(&mut self, start: usize, end: usize, replacement: &str) -> bool {
-        if start > end || end > self.text.len() || replacement.len() != end - start {
-            return false;
-        }
-        if !self.text.is_char_boundary(start) || !self.text.is_char_boundary(end) {
+        if start > end
+            || end > self.text.len_chars()
+            || replacement.chars().count() != end - start
+        {
             return false;
         }
         self.text.delete(start, end);
@@ -493,14 +575,14 @@ impl Buffer {
         }
         let pos = self.point;
         self.insert(pos, s, coalesce);
-        self.point += s.len();
+        self.point += s.chars().count();
     }
 
     pub fn delete(&mut self, start: usize, end: usize) -> String {
         if self.read_only || start >= end {
             return String::new();
         }
-        let end = end.min(self.text.len());
+        let end = end.min(self.text.len_chars());
         let pre_point = self.point;
         let pre_mark = self.mark;
         let pre_mark_active = self.mark_active;
@@ -534,7 +616,7 @@ impl Buffer {
     }
 
     pub fn set_mark(&mut self, pos: usize) {
-        let pos = pos.min(self.text.len());
+        let pos = pos.min(self.text.len_chars());
         if let Some(old) = self.mark
             && old != pos
         {
@@ -555,8 +637,8 @@ impl Buffer {
         if !self.mark_active {
             return None;
         }
-        let m = self.mark?.min(self.text.len());
-        let p = self.point.min(self.text.len());
+        let m = self.mark?.min(self.text.len_chars());
+        let p = self.point.min(self.text.len_chars());
         if m <= p {
             Some((m, p))
         } else {
@@ -565,8 +647,8 @@ impl Buffer {
     }
 
     pub fn region_bounds(&self) -> Option<(usize, usize)> {
-        let m = self.mark?.min(self.text.len());
-        let p = self.point.min(self.text.len());
+        let m = self.mark?.min(self.text.len_chars());
+        let p = self.point.min(self.text.len_chars());
         if m <= p {
             Some((m, p))
         } else {
@@ -584,28 +666,19 @@ impl Buffer {
             return 0;
         }
         let mut removed = 0usize;
-        let mut line = self.text.line_count();
-        while line > 0 {
-            line -= 1;
-            let (s, e) = self.text.line_range(line);
-            let text = self.text.slice_to_string(s, e);
-            let trimmed = text.trim_end_matches([' ', '\t']);
-            if trimmed.len() < text.len() {
-                let removed_here = text.len() - trimmed.len();
-                self.delete(s + trimmed.len(), s + text.len());
-                removed += removed_here;
-            }
+        for (start, end) in self.text.trailing_whitespace_ranges().into_iter().rev() {
+            self.delete(start, end);
+            removed += end - start;
         }
 
         // Delete every trailing newline; the remaining final line is the
         // buffer's last real line, and the editor presents an empty virtual
         // line after it for cursor placement.
-        let text = self.text.to_string();
-        let trimmed_end = text.trim_end_matches('\n').len();
-        if trimmed_end < text.len() {
-            let removed_here = text.len() - trimmed_end;
-            self.delete(trimmed_end, text.len());
-            removed += removed_here;
+        let trailing_newlines = self.text.trailing_newline_count();
+        if trailing_newlines > 0 {
+            let len = self.text.len_chars();
+            self.delete(len - trailing_newlines, len);
+            removed += trailing_newlines;
         }
         removed
     }
@@ -614,6 +687,7 @@ impl Buffer {
         if self.read_only {
             return false;
         }
+        let mut first_changed: Option<usize> = None;
         let result = {
             let pins = &mut self.pins;
             let mark_ring = &mut self.mark_ring;
@@ -622,17 +696,27 @@ impl Buffer {
                 self.point,
                 self.mark,
                 self.mark_active,
-                &mut |edit| adjust_for_undo_edit(pins, mark_ring, edit),
+                &mut |edit| {
+                    let pos = match edit {
+                        UndoEdit::Insert { pos, .. } | UndoEdit::Delete { pos, .. } => pos,
+                    };
+                    first_changed = Some(first_changed.map_or(pos, |m| m.min(pos)));
+                    adjust_for_undo_edit(pins, mark_ring, edit);
+                },
             )
         };
         if let Some((new_pt, new_mark, new_mark_active, new_state)) = result {
-            let len = self.text.len();
+            let len = self.text.len_chars();
             self.point = new_pt.min(len);
             self.mark = new_mark.map(|m| m.min(len));
             self.mark_active = new_mark_active;
             self.state_id = new_state;
             self.modified = self.state_id != self.saved_state_id;
-            self.clear_syntax_cache();
+            if let Some(pos) = first_changed {
+                self.invalidate_syntax_from(pos);
+            } else {
+                self.clear_syntax_cache();
+            }
             true
         } else {
             false
@@ -643,6 +727,7 @@ impl Buffer {
         if self.read_only {
             return false;
         }
+        let mut first_changed: Option<usize> = None;
         let result = {
             let pins = &mut self.pins;
             let mark_ring = &mut self.mark_ring;
@@ -651,17 +736,27 @@ impl Buffer {
                 self.point,
                 self.mark,
                 self.mark_active,
-                &mut |edit| adjust_for_undo_edit(pins, mark_ring, edit),
+                &mut |edit| {
+                    let pos = match edit {
+                        UndoEdit::Insert { pos, .. } | UndoEdit::Delete { pos, .. } => pos,
+                    };
+                    first_changed = Some(first_changed.map_or(pos, |m| m.min(pos)));
+                    adjust_for_undo_edit(pins, mark_ring, edit);
+                },
             )
         };
         if let Some((new_pt, new_mark, new_mark_active, new_state)) = result {
-            let len = self.text.len();
+            let len = self.text.len_chars();
             self.point = new_pt.min(len);
             self.mark = new_mark.map(|m| m.min(len));
             self.mark_active = new_mark_active;
             self.state_id = new_state;
             self.modified = self.state_id != self.saved_state_id;
-            self.clear_syntax_cache();
+            if let Some(pos) = first_changed {
+                self.invalidate_syntax_from(pos);
+            } else {
+                self.clear_syntax_cache();
+            }
             true
         } else {
             false

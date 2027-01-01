@@ -21,6 +21,8 @@ fn is_delimiter(c: char) -> bool {
         )
 }
 
+use crate::buffer::str_char_to_byte;
+
 fn trim_trailing_punctuation(s: &str) -> &str {
     s.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
 }
@@ -57,7 +59,6 @@ fn quoted_token(line: &str, point: usize) -> Option<String> {
 }
 
 fn plain_token(line: &str, point: usize) -> Option<String> {
-    let point = point.min(line.len());
     let mut start = point;
     for (i, c) in line[..point].char_indices().rev() {
         if is_delimiter(c) {
@@ -80,9 +81,9 @@ fn plain_token(line: &str, point: usize) -> Option<String> {
     }
 }
 
-/// Extract the token around `point` (a byte offset within `line`).
+/// Extract the token around `point` (a char offset within `line`).
 pub fn token_at(line: &str, point: usize) -> Option<String> {
-    let point = point.min(line.len());
+    let point = str_char_to_byte(line, point);
     quoted_token(line, point).or_else(|| plain_token(line, point))
 }
 

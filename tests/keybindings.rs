@@ -1,3 +1,5 @@
+mod common;
+use common::type_chars as type_keys;
 use cemacs::editor::Editor;
 use cemacs::keymap::{Key, KeyStroke};
 use cemacs::modes::ModeId;
@@ -8,7 +10,7 @@ fn ctrl_backspace_kills_word_like_m_del() {
     {
         let buf = ed.active_buffer_mut();
         buf.set_content("hello world");
-        buf.point = buf.text.len();
+        buf.point = buf.text.len_chars();
     }
     ed.handle_key(KeyStroke::new(true, false, false, Key::Backspace));
     assert_eq!(ed.active_buffer().text.to_string(), "hello ");
@@ -125,12 +127,6 @@ fn ctrl_x_ctrl_semicolon_prompts_for_missing_comment_syntax() {
     );
     ed.handle_key(KeyStroke::ctrl('g'));
     assert_eq!(ed.active_buffer().text.to_string(), "plain");
-}
-
-fn type_keys(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        ed.handle_key(KeyStroke::char(c));
-    }
 }
 
 #[test]

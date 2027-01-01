@@ -144,172 +144,21 @@ pub fn format_key_seq(keys: &[KeyStroke]) -> String {
         .join(" ")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CommandId {
-    // Motion
-    ForwardChar,
-    BackwardChar,
-    NextLine,
-    PreviousLine,
-    BeginningOfLine,
-    EndOfLine,
-    ForwardWord,
-    BackwardWord,
-    ForwardSexp,
-    BackwardSexp,
-    BeginningOfBuffer,
-    EndOfBuffer,
-    ScrollUpCommand,
-    ScrollDownCommand,
-    RecenterTopBottom,
-    GotoLine,
-    ForwardParagraph,
-    BackwardParagraph,
+macro_rules! define_commands {
+    ($( $variant:ident $( => $name:literal, $doc:literal )? ; )*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum CommandId {
+            $( $variant, )*
+        }
 
-    // Editing
-    SelfInsert,
-    Newline,
-    NewlineAndIndent,
-    CompletionAtPoint,
-    DeleteChar,
-    BackwardDeleteChar,
-    KillWord,
-    BackwardKillWord,
-    KillLine,
-    OpenLine,
-    TransposeChars,
-    TransposeWords,
-    UpcaseWord,
-    DowncaseWord,
-    CapitalizeWord,
-    QuotedInsert,
-    DeleteHorizontalSpace,
-    JustOneSpace,
-    FillParagraph,
-    IndentForTab,
-    DuplicateLine,
-    MoveLineUp,
-    MoveLineDown,
-
-    // Region & Kill Ring
-    SetMark,
-    ExchangePointAndMark,
-    MarkWholeBuffer,
-    KillRegion,
-    CopyRegionAsKill,
-    Yank,
-    YankPop,
-
-    // Undo
-    Undo,
-    Redo,
-
-    // Files & Buffers
-    FindFile,
-    FindFileAtPoint,
-    SaveBuffer,
-    WriteFile,
-    SaveSomeBuffers,
-    RevertBuffer,
-    SwitchToBuffer,
-    KillBuffer,
-    ListBuffers,
-    ReadOnlyMode,
-    InsertFile,
-
-    // Windows
-    SplitWindowBelow,
-    SplitWindowRight,
-    DeleteWindow,
-    DeleteOtherWindows,
-    OtherWindow,
-    EnlargeWindow,
-    EnlargeWindowHorizontally,
-    ShrinkWindowHorizontally,
-    BalanceWindows,
-
-    // Search & Replace
-    ISearchForward,
-    ISearchBackward,
-    ISearchForwardRegexp,
-    ISearchBackwardRegexp,
-    QueryReplace,
-    QueryReplaceRegexp,
-
-    // Help & Meta
-    ExecuteExtendedCommand,
-    DescribeKey,
-    DescribeCommand,
-    DescribeBindings,
-    DescribeMode,
-
-    // Control & Macros
-    KeyboardQuit,
-    UniversalArgument,
-    SaveBuffersKillTerminal,
-    SuspendFrame,
-    StartKbdMacro,
-    EndKbdMacro,
-    CallLastKbdMacro,
-    ToggleLineNumbers,
-    ToggleTruncateLines,
-    DeleteSelectionMode,
-    WhitespaceMode,
-    DeleteTrailingWhitespace,
-    MarkSexp,
-    CommentDwiM,
-    SetCommentPrefix,
-    InsertSnippet,
-    LoadTheme,
-
-    // Dired & WDired
-    Dired,
-    DiredJump,
-    DiredDwimTarget,
-    WdiredChangeToWdiredMode,
-    WdiredFinishEdit,
-    WdiredAbortChanges,
-
-    // Mode keymap commands
-    DiredNextLine,
-    DiredPreviousLine,
-    DiredUpDirectory,
-    DiredFindFile,
-    DiredDisplayFile,
-    DiredViewFile,
-    DiredMark,
-    DiredUnmark,
-    DiredBackwardUnmark,
-    DiredFlagDelete,
-    DiredUnmarkAll,
-    DiredToggleMarks,
-    DiredFlaggedDelete,
-    DiredDelete,
-    DiredRename,
-    DiredCopy,
-    DiredCreateDirectory,
-    DiredChmod,
-    DiredSort,
-    DiredToggleDotfiles,
-    DiredRefresh,
-    DiredCopyName,
-    DiredQuit,
-    CompilationGotoError,
-    CompilationNextErrorInBuffer,
-    CompilationPreviousErrorInBuffer,
-    CompilationQuit,
-    BufferListOpen,
-    BufferListKill,
-    BufferListQuit,
-
-    // Compilation
-    Compile,
-    GrepFind,
-    FdFind,
-    Recompile,
-    NextError,
-    PreviousError,
-    KillCompilation,
+        pub const ALL_COMMANDS: &[CommandSpec] = &[
+            $( $( CommandSpec {
+                id: CommandId::$variant,
+                name: $name,
+                doc: $doc,
+            }, )? )*
+        ];
+    };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,165 +168,169 @@ pub struct CommandSpec {
     pub doc: &'static str,
 }
 
-pub const ALL_COMMANDS: &[CommandSpec] = &[
-    // Motion
-    CommandSpec { id: CommandId::ForwardChar, name: "forward-char", doc: "Move point right N characters." },
-    CommandSpec { id: CommandId::BackwardChar, name: "backward-char", doc: "Move point left N characters." },
-    CommandSpec { id: CommandId::NextLine, name: "next-line", doc: "Move cursor vertically down N lines." },
-    CommandSpec { id: CommandId::PreviousLine, name: "previous-line", doc: "Move cursor vertically up N lines." },
-    CommandSpec { id: CommandId::BeginningOfLine, name: "move-beginning-of-line", doc: "Move point to beginning of current line." },
-    CommandSpec { id: CommandId::EndOfLine, name: "move-end-of-line", doc: "Move point to end of current line." },
-    CommandSpec { id: CommandId::ForwardWord, name: "forward-word", doc: "Move point forward N words." },
-    CommandSpec { id: CommandId::BackwardWord, name: "backward-word", doc: "Move point backward N words." },
-    CommandSpec { id: CommandId::ForwardSexp, name: "forward-sexp", doc: "Move point forward across N balanced expressions." },
-    CommandSpec { id: CommandId::BackwardSexp, name: "backward-sexp", doc: "Move point backward across N balanced expressions." },
-    CommandSpec { id: CommandId::BeginningOfBuffer, name: "beginning-of-buffer", doc: "Move point to the beginning of the buffer." },
-    CommandSpec { id: CommandId::EndOfBuffer, name: "end-of-buffer", doc: "Move point to the end of the buffer." },
-    CommandSpec { id: CommandId::ScrollUpCommand, name: "scroll-up-command", doc: "Scroll text upward (page down)." },
-    CommandSpec { id: CommandId::ScrollDownCommand, name: "scroll-down-command", doc: "Scroll text downward (page up)." },
-    CommandSpec { id: CommandId::RecenterTopBottom, name: "recenter-top-bottom", doc: "Cycle recentering point: center, top, bottom." },
-    CommandSpec { id: CommandId::GotoLine, name: "goto-line", doc: "Go to line number." },
-    CommandSpec { id: CommandId::ForwardParagraph, name: "forward-paragraph", doc: "Move forward to end of paragraph." },
-    CommandSpec { id: CommandId::BackwardParagraph, name: "backward-paragraph", doc: "Move backward to start of paragraph." },
-    // Editing
-    CommandSpec { id: CommandId::Newline, name: "newline", doc: "Insert a newline at point." },
-    CommandSpec { id: CommandId::NewlineAndIndent, name: "newline-and-indent", doc: "Insert a newline and indent according to the major mode." },
-    CommandSpec { id: CommandId::CompletionAtPoint, name: "completion-at-point", doc: "Complete the word or path at point." },
-    CommandSpec { id: CommandId::DeleteChar, name: "delete-char", doc: "Delete N characters forward." },
-    CommandSpec { id: CommandId::BackwardDeleteChar, name: "backward-delete-char", doc: "Delete N characters backward." },
-    CommandSpec { id: CommandId::KillWord, name: "kill-word", doc: "Kill characters forward to end of word." },
-    CommandSpec { id: CommandId::BackwardKillWord, name: "backward-kill-word", doc: "Kill characters backward to start of word." },
-    CommandSpec { id: CommandId::KillLine, name: "kill-line", doc: "Kill the rest of the current line." },
-    CommandSpec { id: CommandId::OpenLine, name: "open-line", doc: "Insert a newline and leave point before it." },
-    CommandSpec { id: CommandId::TransposeChars, name: "transpose-chars", doc: "Interchange characters around point." },
-    CommandSpec { id: CommandId::TransposeWords, name: "transpose-words", doc: "Interchange words around point." },
-    CommandSpec { id: CommandId::UpcaseWord, name: "upcase-word", doc: "Convert following word to upper case." },
-    CommandSpec { id: CommandId::DowncaseWord, name: "downcase-word", doc: "Convert following word to lower case." },
-    CommandSpec { id: CommandId::CapitalizeWord, name: "capitalize-word", doc: "Capitalize the following word." },
-    CommandSpec { id: CommandId::QuotedInsert, name: "quoted-insert", doc: "Read next input key and insert it literally." },
-    CommandSpec { id: CommandId::DeleteHorizontalSpace, name: "delete-horizontal-space", doc: "Delete spaces and tabs around point." },
-    CommandSpec { id: CommandId::JustOneSpace, name: "just-one-space", doc: "Delete spaces/tabs around point, leaving one space." },
-    CommandSpec { id: CommandId::FillParagraph, name: "fill-paragraph", doc: "Reflow paragraph to fill-column." },
-    CommandSpec { id: CommandId::IndentForTab, name: "indent-for-tab-command", doc: "Insert tab or spaces to next tab stop." },
-    CommandSpec { id: CommandId::DuplicateLine, name: "duplicate-line", doc: "Duplicate current line below and move point to the copy." },
-    CommandSpec { id: CommandId::MoveLineUp, name: "move-line-up", doc: "Move current line up one line, keeping point's column." },
-    CommandSpec { id: CommandId::MoveLineDown, name: "move-line-down", doc: "Move current line down one line, keeping point's column." },
-    // Region & Kill Ring
-    CommandSpec { id: CommandId::SetMark, name: "set-mark-command", doc: "Set the mark at point and activate region." },
-    CommandSpec { id: CommandId::ExchangePointAndMark, name: "exchange-point-and-mark", doc: "Swap point and mark." },
-    CommandSpec { id: CommandId::MarkWholeBuffer, name: "mark-whole-buffer", doc: "Put point at beginning and mark at end of buffer." },
-    CommandSpec { id: CommandId::KillRegion, name: "kill-region", doc: "Kill text between point and mark." },
-    CommandSpec { id: CommandId::CopyRegionAsKill, name: "kill-ring-save", doc: "Save region to kill ring without deleting." },
-    CommandSpec { id: CommandId::Yank, name: "yank", doc: "Reinsert the last stretch of killed text." },
-    CommandSpec { id: CommandId::YankPop, name: "yank-pop", doc: "Replace just-yanked text with earlier kill." },
-    // Undo
-    CommandSpec { id: CommandId::Undo, name: "undo", doc: "Undo previous change(s)." },
-    CommandSpec { id: CommandId::Redo, name: "undo-redo", doc: "Redo the last undone change(s)." },
-    // Files & Buffers
-    CommandSpec { id: CommandId::FindFile, name: "find-file", doc: "Edit a file." },
-    CommandSpec { id: CommandId::FindFileAtPoint, name: "find-file-at-point", doc: "Open the file, URL, or location under point (ffap)." },
-    CommandSpec { id: CommandId::SaveBuffer, name: "save-buffer", doc: "Save current buffer to its file." },
-    CommandSpec { id: CommandId::WriteFile, name: "write-file", doc: "Write current buffer to a specified file." },
-    CommandSpec { id: CommandId::SaveSomeBuffers, name: "save-some-buffers", doc: "Save all modified file-visiting buffers." },
-    CommandSpec { id: CommandId::RevertBuffer, name: "revert-buffer", doc: "Reload current buffer from its file on disk." },
-    CommandSpec { id: CommandId::SwitchToBuffer, name: "switch-to-buffer", doc: "Switch to another buffer." },
-    CommandSpec { id: CommandId::KillBuffer, name: "kill-buffer", doc: "Kill a buffer." },
-    CommandSpec { id: CommandId::ListBuffers, name: "list-buffers", doc: "Display a list of existing buffers." },
-    CommandSpec { id: CommandId::ReadOnlyMode, name: "read-only-mode", doc: "Toggle read-only status of current buffer." },
-    CommandSpec { id: CommandId::InsertFile, name: "insert-file", doc: "Insert contents of a file at point." },
-    // Windows
-    CommandSpec { id: CommandId::SplitWindowBelow, name: "split-window-below", doc: "Split window into two stacked windows." },
-    CommandSpec { id: CommandId::SplitWindowRight, name: "split-window-right", doc: "Split window side by side." },
-    CommandSpec { id: CommandId::DeleteWindow, name: "delete-window", doc: "Delete the selected window." },
-    CommandSpec { id: CommandId::DeleteOtherWindows, name: "delete-other-windows", doc: "Make the selected window fill the frame." },
-    CommandSpec { id: CommandId::OtherWindow, name: "other-window", doc: "Select the next window." },
-    CommandSpec { id: CommandId::EnlargeWindow, name: "enlarge-window", doc: "Make selected window taller." },
-    CommandSpec { id: CommandId::EnlargeWindowHorizontally, name: "enlarge-window-horizontally", doc: "Make selected window wider." },
-    CommandSpec { id: CommandId::ShrinkWindowHorizontally, name: "shrink-window-horizontally", doc: "Make selected window narrower." },
-    CommandSpec { id: CommandId::BalanceWindows, name: "balance-windows", doc: "Balance sizes of split windows." },
-    // Search & Replace
-    CommandSpec { id: CommandId::ISearchForward, name: "isearch-forward", doc: "Incremental search forward." },
-    CommandSpec { id: CommandId::ISearchBackward, name: "isearch-backward", doc: "Incremental search backward." },
-    CommandSpec { id: CommandId::ISearchForwardRegexp, name: "isearch-forward-regexp", doc: "Incremental regex search forward (Rust regex crate syntax)." },
-    CommandSpec { id: CommandId::ISearchBackwardRegexp, name: "isearch-backward-regexp", doc: "Incremental regex search backward (Rust regex crate syntax)." },
-    CommandSpec { id: CommandId::QueryReplace, name: "query-replace", doc: "Interactively replace literal string." },
-    CommandSpec { id: CommandId::QueryReplaceRegexp, name: "query-replace-regexp", doc: "Interactively replace regexp matches (Rust regex crate syntax; replacements use $1/${name})." },
-    // Help & Meta
-    CommandSpec { id: CommandId::ExecuteExtendedCommand, name: "execute-extended-command", doc: "Read a command name and execute it." },
-    CommandSpec { id: CommandId::DescribeKey, name: "describe-key", doc: "Display documentation for a key sequence." },
-    CommandSpec { id: CommandId::DescribeCommand, name: "describe-function", doc: "Display documentation for a command." },
-    CommandSpec { id: CommandId::DescribeBindings, name: "describe-bindings", doc: "List all active key bindings." },
-    CommandSpec { id: CommandId::DescribeMode, name: "describe-mode", doc: "Display documentation for current major mode." },
-    // Control & Macros
-    CommandSpec { id: CommandId::KeyboardQuit, name: "keyboard-quit", doc: "Signal a quit condition." },
-    CommandSpec { id: CommandId::UniversalArgument, name: "universal-argument", doc: "Begin a numeric argument for the next command." },
-    CommandSpec { id: CommandId::SaveBuffersKillTerminal, name: "save-buffers-kill-terminal", doc: "Offer to save modified buffers and exit." },
-    CommandSpec { id: CommandId::SuspendFrame, name: "suspend-frame", doc: "Suspend the editor (SIGTSTP)." },
-    CommandSpec { id: CommandId::StartKbdMacro, name: "start-kbd-macro", doc: "Start recording a keyboard macro." },
-    CommandSpec { id: CommandId::EndKbdMacro, name: "end-kbd-macro", doc: "Finish recording a keyboard macro." },
-    CommandSpec { id: CommandId::CallLastKbdMacro, name: "call-last-kbd-macro", doc: "Execute the last recorded keyboard macro." },
-    CommandSpec { id: CommandId::ToggleLineNumbers, name: "display-line-numbers-mode", doc: "Toggle line numbers in the gutter." },
-    CommandSpec { id: CommandId::ToggleTruncateLines, name: "toggle-truncate-lines", doc: "Toggle line truncation vs soft wrapping." },
-    CommandSpec { id: CommandId::DeleteSelectionMode, name: "delete-selection-mode", doc: "Toggle Delete Selection mode: typing or DEL replaces the active region." },
-    CommandSpec { id: CommandId::WhitespaceMode, name: "whitespace-mode", doc: "Toggle visible whitespace (spaces as ·, tabs as ») and trim trailing whitespace on save." },
-    CommandSpec { id: CommandId::DeleteTrailingWhitespace, name: "delete-trailing-whitespace", doc: "Delete trailing spaces and tabs on every line of the buffer." },
-    CommandSpec { id: CommandId::MarkSexp, name: "mark-sexp", doc: "Set mark at point and move point past the next balanced expression." },
-    CommandSpec { id: CommandId::LoadTheme, name: "load-theme", doc: "Switch color theme by name." },
-    CommandSpec { id: CommandId::CommentDwiM, name: "comment-dwim", doc: "Comment or uncomment the current line or active region." },
-    CommandSpec { id: CommandId::SetCommentPrefix, name: "set-comment-prefix", doc: "Set this buffer's comment prefix." },
-    CommandSpec { id: CommandId::InsertSnippet, name: "insert-snippet", doc: "Insert a snippet at point (choose with completion)." },
-    // Dired & WDired
-    CommandSpec { id: CommandId::Dired, name: "dired", doc: "Open directory editor (dired) for a directory." },
-    CommandSpec { id: CommandId::DiredJump, name: "dired-jump", doc: "Jump to dired buffer corresponding to current file or directory." },
-    CommandSpec { id: CommandId::DiredDwimTarget, name: "dired-dwim-target", doc: "Toggle guessing dired copy/rename targets from another dired window." },
-    CommandSpec { id: CommandId::WdiredChangeToWdiredMode, name: "wdired-change-to-wdired-mode", doc: "Switch a dired buffer into editable wdired mode." },
-    CommandSpec { id: CommandId::WdiredFinishEdit, name: "wdired-finish-edit", doc: "Apply wdired changes to disk and return to dired." },
-    CommandSpec { id: CommandId::WdiredAbortChanges, name: "wdired-abort-changes", doc: "Abort wdired edits and restore the dired listing." },
-    CommandSpec { id: CommandId::DiredNextLine, name: "dired-next-line", doc: "Move to the next dired entry." },
-    CommandSpec { id: CommandId::DiredPreviousLine, name: "dired-previous-line", doc: "Move to the previous dired entry." },
-    CommandSpec { id: CommandId::DiredUpDirectory, name: "dired-up-directory", doc: "Open the parent directory in dired." },
-    CommandSpec { id: CommandId::DiredFindFile, name: "dired-find-file", doc: "Open the file or directory on this line." },
-    CommandSpec { id: CommandId::DiredDisplayFile, name: "dired-display-file", doc: "Open the entry on this line in another window." },
-    CommandSpec { id: CommandId::DiredViewFile, name: "dired-view-file", doc: "Open the entry on this line." },
-    CommandSpec { id: CommandId::DiredMark, name: "dired-mark", doc: "Mark the entry on this line and move down." },
-    CommandSpec { id: CommandId::DiredUnmark, name: "dired-unmark", doc: "Unmark the entry on this line and move down." },
-    CommandSpec { id: CommandId::DiredBackwardUnmark, name: "dired-backward-unmark", doc: "Unmark the previous entry." },
-    CommandSpec { id: CommandId::DiredFlagDelete, name: "dired-flag-file-deletion", doc: "Flag the entry on this line for deletion and move down." },
-    CommandSpec { id: CommandId::DiredUnmarkAll, name: "dired-unmark-all-marks", doc: "Remove all marks from the listing." },
-    CommandSpec { id: CommandId::DiredToggleMarks, name: "dired-toggle-marks", doc: "Invert marked and unmarked entries." },
-    CommandSpec { id: CommandId::DiredFlaggedDelete, name: "dired-do-flagged-delete", doc: "Delete all flagged entries." },
-    CommandSpec { id: CommandId::DiredDelete, name: "dired-do-delete", doc: "Delete marked entries or the entry on this line." },
-    CommandSpec { id: CommandId::DiredRename, name: "dired-do-rename", doc: "Rename marked entries or the entry on this line." },
-    CommandSpec { id: CommandId::DiredCopy, name: "dired-do-copy", doc: "Copy marked entries or the entry on this line." },
-    CommandSpec { id: CommandId::DiredCreateDirectory, name: "dired-create-directory", doc: "Create a new directory." },
-    CommandSpec { id: CommandId::DiredChmod, name: "dired-do-chmod", doc: "Change mode bits of marked entries." },
-    CommandSpec { id: CommandId::DiredSort, name: "dired-sort-toggle-or-edit", doc: "Cycle the dired sort order." },
-    CommandSpec { id: CommandId::DiredToggleDotfiles, name: "dired-toggle-dotfiles", doc: "Show or hide dotfiles." },
-    CommandSpec { id: CommandId::DiredRefresh, name: "dired-revert", doc: "Refresh the directory listing." },
-    CommandSpec { id: CommandId::DiredCopyName, name: "dired-copy-filename-as-kill", doc: "Copy the entry name on this line to the kill ring." },
-    CommandSpec { id: CommandId::DiredQuit, name: "dired-quit", doc: "Leave dired and switch to another buffer." },
-    CommandSpec { id: CommandId::CompilationGotoError, name: "compilation-goto-error", doc: "Jump to the source location of the error on this line." },
-    CommandSpec { id: CommandId::CompilationNextErrorInBuffer, name: "compilation-next-error-in-buffer", doc: "Move to the next error line inside the compilation buffer." },
-    CommandSpec { id: CommandId::CompilationPreviousErrorInBuffer, name: "compilation-previous-error-in-buffer", doc: "Move to the previous error line inside the compilation buffer." },
-    CommandSpec { id: CommandId::CompilationQuit, name: "compilation-quit", doc: "Leave the compilation buffer." },
-    CommandSpec { id: CommandId::BufferListOpen, name: "buffer-list-open", doc: "Open the buffer on this line." },
-    CommandSpec { id: CommandId::BufferListKill, name: "buffer-list-kill", doc: "Kill the buffer on this line." },
-    CommandSpec { id: CommandId::BufferListQuit, name: "buffer-list-quit", doc: "Leave the buffer list." },
-    // Compilation
-    CommandSpec { id: CommandId::Compile, name: "compile", doc: "Run a shell command in *compilation* buffer." },
-    CommandSpec { id: CommandId::GrepFind, name: "grep-find", doc: "Edit the rg command line (default: rg -uu --no-heading --color=never -nSe '') and run it in the focused buffer's directory." },
-    CommandSpec { id: CommandId::FdFind, name: "fd-find", doc: "Find a file in the focused buffer's directory tree using fd with fido completion." },
-    CommandSpec { id: CommandId::Recompile, name: "recompile", doc: "Re-run the last compilation command." },
-    CommandSpec { id: CommandId::NextError, name: "next-error", doc: "Visit the next compilation error." },
-    CommandSpec { id: CommandId::PreviousError, name: "previous-error", doc: "Visit the previous compilation error." },
-    CommandSpec { id: CommandId::KillCompilation, name: "kill-compilation", doc: "Terminate the running compilation process." },
-];
+define_commands! {
+    ForwardChar => "forward-char", "Move point right N characters.";
+    BackwardChar => "backward-char", "Move point left N characters.";
+    NextLine => "next-line", "Move cursor vertically down N lines.";
+    PreviousLine => "previous-line", "Move cursor vertically up N lines.";
+    BeginningOfLine => "move-beginning-of-line", "Move point to beginning of current line.";
+    EndOfLine => "move-end-of-line", "Move point to end of current line.";
+    ForwardWord => "forward-word", "Move point forward N words.";
+    BackwardWord => "backward-word", "Move point backward N words.";
+    ForwardSexp => "forward-sexp", "Move point forward across N balanced expressions.";
+    BackwardSexp => "backward-sexp", "Move point backward across N balanced expressions.";
+    BeginningOfBuffer => "beginning-of-buffer", "Move point to the beginning of the buffer.";
+    EndOfBuffer => "end-of-buffer", "Move point to the end of the buffer.";
+    ScrollUpCommand => "scroll-up-command", "Scroll text upward (page down).";
+    ScrollDownCommand => "scroll-down-command", "Scroll text downward (page up).";
+    RecenterTopBottom => "recenter-top-bottom", "Cycle recentering point: center, top, bottom.";
+    GotoLine => "goto-line", "Go to line number.";
+    ForwardParagraph => "forward-paragraph", "Move forward to end of paragraph.";
+    BackwardParagraph => "backward-paragraph", "Move backward to start of paragraph.";
+    SelfInsert;
+    Newline => "newline", "Insert a newline at point.";
+    NewlineAndIndent => "newline-and-indent", "Insert a newline and indent according to the major mode.";
+    CompletionAtPoint => "completion-at-point", "Complete the word or path at point.";
+    DeleteChar => "delete-char", "Delete N characters forward.";
+    BackwardDeleteChar => "backward-delete-char", "Delete N characters backward.";
+    KillWord => "kill-word", "Kill characters forward to end of word.";
+    BackwardKillWord => "backward-kill-word", "Kill characters backward to start of word.";
+    KillLine => "kill-line", "Kill the rest of the current line.";
+    OpenLine => "open-line", "Insert a newline and leave point before it.";
+    TransposeChars => "transpose-chars", "Interchange characters around point.";
+    TransposeWords => "transpose-words", "Interchange words around point.";
+    UpcaseWord => "upcase-word", "Convert following word to upper case.";
+    DowncaseWord => "downcase-word", "Convert following word to lower case.";
+    CapitalizeWord => "capitalize-word", "Capitalize the following word.";
+    QuotedInsert => "quoted-insert", "Read next input key and insert it literally.";
+    DeleteHorizontalSpace => "delete-horizontal-space", "Delete spaces and tabs around point.";
+    JustOneSpace => "just-one-space", "Delete spaces/tabs around point, leaving one space.";
+    FillParagraph => "fill-paragraph", "Reflow paragraph to fill-column.";
+    IndentForTab => "indent-for-tab-command", "Insert tab or spaces to next tab stop.";
+    DuplicateLine => "duplicate-line", "Duplicate current line below and move point to the copy.";
+    MoveLineUp => "move-line-up", "Move current line up one line, keeping point's column.";
+    MoveLineDown => "move-line-down", "Move current line down one line, keeping point's column.";
+    SetMark => "set-mark-command", "Set the mark at point and activate region.";
+    ExchangePointAndMark => "exchange-point-and-mark", "Swap point and mark.";
+    MarkWholeBuffer => "mark-whole-buffer", "Put point at beginning and mark at end of buffer.";
+    KillRegion => "kill-region", "Kill text between point and mark.";
+    CopyRegionAsKill => "kill-ring-save", "Save region to kill ring without deleting.";
+    Yank => "yank", "Reinsert the last stretch of killed text.";
+    YankPop => "yank-pop", "Replace just-yanked text with earlier kill.";
+    Undo => "undo", "Undo previous change(s).";
+    Redo => "undo-redo", "Redo the last undone change(s).";
+    FindFile => "find-file", "Edit a file.";
+    FindFileAtPoint => "find-file-at-point", "Open the file, URL, or location under point (ffap).";
+    SaveBuffer => "save-buffer", "Save current buffer to its file.";
+    WriteFile => "write-file", "Write current buffer to a specified file.";
+    SaveSomeBuffers => "save-some-buffers", "Save all modified file-visiting buffers.";
+    RevertBuffer => "revert-buffer", "Reload current buffer from its file on disk.";
+    SwitchToBuffer => "switch-to-buffer", "Switch to another buffer.";
+    KillBuffer => "kill-buffer", "Kill a buffer.";
+    ListBuffers => "list-buffers", "Display a list of existing buffers.";
+    ReadOnlyMode => "read-only-mode", "Toggle read-only status of current buffer.";
+    InsertFile => "insert-file", "Insert contents of a file at point.";
+    SplitWindowBelow => "split-window-below", "Split window into two stacked windows.";
+    SplitWindowRight => "split-window-right", "Split window side by side.";
+    DeleteWindow => "delete-window", "Delete the selected window.";
+    DeleteOtherWindows => "delete-other-windows", "Make the selected window fill the frame.";
+    OtherWindow => "other-window", "Select the next window.";
+    EnlargeWindow => "enlarge-window", "Make selected window taller.";
+    EnlargeWindowHorizontally => "enlarge-window-horizontally", "Make selected window wider.";
+    ShrinkWindowHorizontally => "shrink-window-horizontally", "Make selected window narrower.";
+    BalanceWindows => "balance-windows", "Balance sizes of split windows.";
+    ISearchForward => "isearch-forward", "Incremental search forward.";
+    ISearchBackward => "isearch-backward", "Incremental search backward.";
+    ISearchForwardRegexp => "isearch-forward-regexp", "Incremental regex search forward (Rust regex crate syntax).";
+    ISearchBackwardRegexp => "isearch-backward-regexp", "Incremental regex search backward (Rust regex crate syntax).";
+    QueryReplace => "query-replace", "Interactively replace literal string.";
+    QueryReplaceRegexp => "query-replace-regexp", "Interactively replace regexp matches (Rust regex crate syntax; replacements use $1/${name}).";
+    ExecuteExtendedCommand => "execute-extended-command", "Read a command name and execute it.";
+    DescribeKey => "describe-key", "Display documentation for a key sequence.";
+    DescribeCommand => "describe-function", "Display documentation for a command.";
+    DescribeBindings => "describe-bindings", "List all active key bindings.";
+    DescribeMode => "describe-mode", "Display documentation for current major mode.";
+    KeyboardQuit => "keyboard-quit", "Signal a quit condition.";
+    UniversalArgument => "universal-argument", "Begin a numeric argument for the next command.";
+    SaveBuffersKillTerminal => "save-buffers-kill-terminal", "Offer to save modified buffers and exit.";
+    SuspendFrame => "suspend-frame", "Suspend the editor (SIGTSTP).";
+    StartKbdMacro => "start-kbd-macro", "Start recording a keyboard macro.";
+    EndKbdMacro => "end-kbd-macro", "Finish recording a keyboard macro.";
+    CallLastKbdMacro => "call-last-kbd-macro", "Execute the last recorded keyboard macro.";
+    ToggleLineNumbers => "display-line-numbers-mode", "Toggle line numbers in the gutter.";
+    ToggleTruncateLines => "toggle-truncate-lines", "Toggle line truncation vs soft wrapping.";
+    DeleteSelectionMode => "delete-selection-mode", "Toggle Delete Selection mode: typing or DEL replaces the active region.";
+    WhitespaceMode => "whitespace-mode", "Toggle visible whitespace (spaces as ·, tabs as ») and trim trailing whitespace on save.";
+    DeleteTrailingWhitespace => "delete-trailing-whitespace", "Delete trailing spaces and tabs on every line of the buffer.";
+    MarkSexp => "mark-sexp", "Set mark at point and move point past the next balanced expression.";
+    CommentDwiM => "comment-dwim", "Comment or uncomment the current line or active region.";
+    SetCommentPrefix => "set-comment-prefix", "Set this buffer's comment prefix.";
+    InsertSnippet => "insert-snippet", "Insert a snippet at point (choose with completion).";
+    LoadTheme => "load-theme", "Switch color theme by name.";
+    Dired => "dired", "Open directory editor (dired) for a directory.";
+    DiredJump => "dired-jump", "Jump to dired buffer corresponding to current file or directory.";
+    DiredDwimTarget => "dired-dwim-target", "Toggle guessing dired copy/rename targets from another dired window.";
+    WdiredChangeToWdiredMode => "wdired-change-to-wdired-mode", "Switch a dired buffer into editable wdired mode.";
+    WdiredFinishEdit => "wdired-finish-edit", "Apply wdired changes to disk and return to dired.";
+    WdiredAbortChanges => "wdired-abort-changes", "Abort wdired edits and restore the dired listing.";
+    DiredNextLine => "dired-next-line", "Move to the next dired entry.";
+    DiredPreviousLine => "dired-previous-line", "Move to the previous dired entry.";
+    DiredUpDirectory => "dired-up-directory", "Open the parent directory in dired.";
+    DiredFindFile => "dired-find-file", "Open the file or directory on this line.";
+    DiredDisplayFile => "dired-display-file", "Open the entry on this line in another window.";
+    DiredViewFile => "dired-view-file", "Open the entry on this line.";
+    DiredMark => "dired-mark", "Mark the entry on this line and move down.";
+    DiredUnmark => "dired-unmark", "Unmark the entry on this line and move down.";
+    DiredBackwardUnmark => "dired-backward-unmark", "Unmark the previous entry.";
+    DiredFlagDelete => "dired-flag-file-deletion", "Flag the entry on this line for deletion and move down.";
+    DiredUnmarkAll => "dired-unmark-all-marks", "Remove all marks from the listing.";
+    DiredToggleMarks => "dired-toggle-marks", "Invert marked and unmarked entries.";
+    DiredFlaggedDelete => "dired-do-flagged-delete", "Delete all flagged entries.";
+    DiredDelete => "dired-do-delete", "Delete marked entries or the entry on this line.";
+    DiredRename => "dired-do-rename", "Rename marked entries or the entry on this line.";
+    DiredCopy => "dired-do-copy", "Copy marked entries or the entry on this line.";
+    DiredCreateDirectory => "dired-create-directory", "Create a new directory.";
+    DiredChmod => "dired-do-chmod", "Change mode bits of marked entries.";
+    DiredSort => "dired-sort-toggle-or-edit", "Cycle the dired sort order.";
+    DiredToggleDotfiles => "dired-toggle-dotfiles", "Show or hide dotfiles.";
+    DiredRefresh => "dired-revert", "Refresh the directory listing.";
+    DiredCopyName => "dired-copy-filename-as-kill", "Copy the entry name on this line to the kill ring.";
+    DiredQuit => "dired-quit", "Leave dired and switch to another buffer.";
+    CompilationGotoError => "compilation-goto-error", "Jump to the source location of the error on this line.";
+    CompilationNextErrorInBuffer => "compilation-next-error-in-buffer", "Move to the next error line inside the compilation buffer.";
+    CompilationPreviousErrorInBuffer => "compilation-previous-error-in-buffer", "Move to the previous error line inside the compilation buffer.";
+    CompilationQuit => "compilation-quit", "Leave the compilation buffer.";
+    BufferListOpen => "buffer-list-open", "Open the buffer on this line.";
+    BufferListKill => "buffer-list-kill", "Kill the buffer on this line.";
+    BufferListQuit => "buffer-list-quit", "Leave the buffer list.";
+    ShellCommand => "shell-command", "Run a shell command synchronously in the focused buffer's directory."; 
+    AsyncShellCommand => "async-shell-command", "Run a shell command asynchronously in the focused buffer's directory.";
+    DiredShellCommand => "dired-do-shell-command", "Run a shell command on marked or current dired files.";
+    DiredAsyncShellCommand => "dired-do-async-shell-command", "Run a shell command asynchronously on marked or current dired files.";
+    Compile => "compile", "Run a shell command in *compilation* buffer.";
+    GrepFind => "grep-find", "Edit the rg command line (default: rg -uu --no-heading --color=never -nSe '') and run it in the focused buffer's directory.";
+    FdFind => "fd-find", "Find a file in the focused buffer's directory tree using fd with fido completion.";
+    JoinLine => "join-line", "Join the current line to the previous line and fix whitespace.";
+    GenerateTags => "generate-tags", "Run external ctags in the focused directory to regenerate TAGS.";
+    VisitTagsTable => "visit-tags-table", "Load a TAGS or ctags file into the tag index.";
+    FindTag => "find-tag", "Jump to the definition of the tag at point.";
+    PopTagMark => "pop-tag-mark", "Return to the buffer and point before the last find-tag jump.";
+    Recompile => "recompile", "Re-run the last compilation command.";
+    NextError => "next-error", "Visit the next compilation error.";
+    PreviousError => "previous-error", "Visit the previous compilation error.";
+    KillCompilation => "kill-compilation", "Terminate the running compilation process.";
+}
 
 pub fn command_spec(id: CommandId) -> Option<&'static CommandSpec> {
     ALL_COMMANDS.iter().find(|c| c.id == id)
 }
 
 pub fn command_by_name(name: &str) -> Option<&'static CommandSpec> {
+    let name = if name == "delete-indentation" {
+        "join-line"
+    } else {
+        name
+    };
     ALL_COMMANDS.iter().find(|c| c.name == name)
 }
 
@@ -633,7 +486,6 @@ pub fn default_global_keymap() -> Keymap {
         &[KeyStroke::new(false, true, false, Key::Tab)],
         CommandId::CompletionAtPoint,
     );
-    km.bind(&[cm('i')], CommandId::CompletionAtPoint);
     km.bind(&[c(',')], CommandId::DuplicateLine);
     km.bind(&[m('p')], CommandId::MoveLineUp);
     km.bind(&[m('n')], CommandId::MoveLineDown);
@@ -686,6 +538,17 @@ pub fn default_global_keymap() -> Keymap {
     km.bind(&[cm('r')], CommandId::ISearchBackwardRegexp);
     km.bind(&[m('%')], CommandId::QueryReplace);
     km.bind(&[cm('%')], CommandId::QueryReplaceRegexp);
+
+    // Shell
+    km.bind(&[m('!')], CommandId::ShellCommand);
+    km.bind(&[m('&')], CommandId::AsyncShellCommand);
+
+    // Tags
+    km.bind(&[m('.')], CommandId::FindTag);
+    km.bind(&[m(',')], CommandId::PopTagMark);
+
+    // Join current line to previous line (Emacs delete-indentation)
+    km.bind(&[m('^')], CommandId::JoinLine);
 
     // Help & Meta
     km.bind(&[m('x')], CommandId::ExecuteExtendedCommand);
@@ -740,6 +603,8 @@ pub fn default_mode_keymaps() -> HashMap<ModeId, Keymap> {
     dired.bind(&[k('g')], CommandId::DiredRefresh);
     dired.bind(&[k('w')], CommandId::DiredCopyName);
     dired.bind(&[k('q')], CommandId::DiredQuit);
+    dired.bind(&[k('!')], CommandId::DiredShellCommand);
+    dired.bind(&[k('&')], CommandId::DiredAsyncShellCommand);
     maps.insert(ModeId::Dired, dired);
 
     let mut comp = Keymap::new();

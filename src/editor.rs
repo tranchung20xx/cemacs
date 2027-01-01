@@ -93,6 +93,8 @@ pub struct Editor {
     pub theme: Theme,
     pub theme_name: String,
     pub compilation: Option<crate::compile::CompilationState>,
+    pub tags: Option<crate::tags::TagTable>,
+    pub tag_mark_stack: Vec<(BufferId, usize)>,
     pub term_width: u16,
     pub term_height: u16,
     pub quit: bool,
@@ -103,7 +105,7 @@ impl Editor {
     pub fn new(width: u16, height: u16) -> Self {
         let scratch_id = BufferId(1);
         let mut scratch = Buffer::new(scratch_id, "*scratch*");
-        scratch.major_mode = ModeId::Fundamental;
+        scratch.set_major_mode(ModeId::Fundamental);
         scratch.set_content(
             ";; This buffer is for text that is not saved.\n\
              ;; Try C-x C-f to open a file, M-x for commands, C-h b for bindings.\n\n",
@@ -163,6 +165,8 @@ impl Editor {
             theme: Theme::gruber_darker(),
             theme_name: "gruber-darker".to_string(),
             compilation: None,
+            tags: None,
+            tag_mark_stack: Vec::new(),
             term_width: width.max(20),
             term_height: height.max(4),
             quit: false,
@@ -248,7 +252,7 @@ impl Editor {
         };
         if let Some(buf) = self.buffers.iter_mut().find(|b| b.id == buf_id) {
             let pt = buf.pin(point_pin);
-            buf.point = pt.min(buf.text.len());
+            buf.point = pt.min(buf.text.len_chars());
         }
     }
 
@@ -259,7 +263,7 @@ impl Editor {
         let Some(buf) = self.buffers.iter().find(|b| b.id == w.buffer_id) else {
             return 0;
         };
-        buf.pin(w.top_pin).min(buf.text.len())
+        buf.pin(w.top_pin).min(buf.text.len_chars())
     }
 
     pub fn set_active_window_top(&mut self, pos: usize) {
@@ -312,7 +316,7 @@ impl Editor {
         let new_id = self.alloc_window_id();
         let Some((buf_id, point, top)) = self.windows.find(self.active_window).and_then(|w| {
             let buf = self.buffers.iter().find(|b| b.id == w.buffer_id)?;
-            let len = buf.text.len();
+            let len = buf.text.len_chars();
             Some((w.buffer_id, buf.point.min(len), buf.pin(w.top_pin).min(len)))
         }) else {
             return;
@@ -361,7 +365,7 @@ impl Editor {
         let show_line_numbers = self.show_line_numbers;
         let truncate = self.truncate_lines;
         let buf = self.buffers.iter_mut().find(|b| b.id == buf_id)?;
-        let point_line = buf.text.byte_to_line(pt);
+        let point_line = buf.text.pos_to_line(pt);
         let tab_width = buf.tab_width;
         let gutter = layout::line_number_gutter_width(
             point_line,
@@ -493,7 +497,7 @@ impl Editor {
         } else {
             let mut b = Buffer::new(id, name);
             b.path = Some(path.to_path_buf());
-            b.major_mode = crate::modes::detect_mode(Some(path), "");
+            b.set_major_mode(crate::modes::detect_mode(Some(path), ""));
             self.message("(New file)");
             b
         };
@@ -528,13 +532,13 @@ impl Editor {
 
         let mut buf = Buffer::new(id, name);
         buf.path = Some(canon);
-        buf.major_mode = ModeId::Dired;
+        buf.set_major_mode(ModeId::Dired);
         buf.set_content(&text);
         buf.read_only = true;
         buf.dired = Some(state);
         if buf.text.line_count() > crate::dired::HEADER_LINES {
             let (s, e) = buf.text.line_range(crate::dired::HEADER_LINES);
-            let line_text = buf.text.slice_to_string(s, e);
+            let line_text = buf.text.slice(s, e);
             let col = crate::dired::entry_name_col(&line_text).unwrap_or(crate::dired::NAME_COL);
             buf.point = (s + col).min(e);
         }
@@ -559,7 +563,7 @@ impl Editor {
                 let line = crate::dired::HEADER_LINES + idx;
                 let buf = self.active_buffer_mut();
                 let (s, e) = buf.text.line_range(line);
-                let line_text = buf.text.slice_to_string(s, e);
+                let line_text = buf.text.slice(s, e);
                 let col = crate::dired::entry_name_col(&line_text).unwrap_or(crate::dired::NAME_COL);
                 buf.point = (s + col).min(e);
                 self.ensure_active_visible();
@@ -581,14 +585,14 @@ impl Editor {
             existing.read_only = false;
             existing.set_content(content);
             existing.read_only = true;
-            existing.major_mode = mode;
+            existing.set_major_mode(mode);
             existing.id
         } else {
             let id = self.alloc_buffer_id();
             let mut b = Buffer::new(id, name);
             b.set_content(content);
             b.read_only = true;
-            b.major_mode = mode;
+            b.set_major_mode(mode);
             self.buffers.push(b);
             id
         };
@@ -1044,7 +1048,7 @@ impl Editor {
         if let Some(is) = self.isearch.take() {
             let orig_pt = is.origin_point;
             let orig_top = is.origin_top;
-            let len = self.active_buffer().text.len();
+            let len = self.active_buffer().text.len_chars();
             self.active_buffer_mut().point = orig_pt.min(len);
             self.save_active_point_to_window();
             self.set_active_window_top(orig_top.min(len));

@@ -1,3 +1,5 @@
+mod common;
+use common::type_chars as type_str;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,12 +17,6 @@ fn temp_dir(label: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn type_str(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        ed.handle_key(KeyStroke::char(c));
-    }
 }
 
 #[test]

@@ -63,6 +63,16 @@ impl SnippetBook {
             "main",
             "int main(int argc, char **argv) {\n    \n}",
         );
+        add(
+            ModeId::Cpp,
+            "for",
+            "for (int i = 0; i < n; i++) {\n    \n}",
+        );
+        add(
+            ModeId::Cpp,
+            "main",
+            "int main(int argc, char **argv) {\n    \n}",
+        );
 
         add(
             ModeId::Go,
@@ -208,12 +218,12 @@ fn unescape_body(s: &str) -> String {
 /// Word token immediately before point in the current line, using the same
 /// identifier-ish characters accepted for snippet triggers.
 pub fn trigger_before_point(buf: &Buffer) -> Option<(usize, String)> {
-    let point = buf.point.min(buf.text.len());
-    let line = buf.text.byte_to_line(point);
+    let point = buf.point.min(buf.text.len_chars());
+    let line = buf.text.pos_to_line(point);
     let line_start = buf.text.line_start(line);
     let mut start = point;
     while start > line_start {
-        let prev = buf.text.prev_char_boundary(start);
+        let prev = start.saturating_sub(1);
         match buf.text.char_at(prev) {
             Some(c) if c.is_alphanumeric() || matches!(c, '_' | '-') => start = prev,
             _ => break,
@@ -222,22 +232,22 @@ pub fn trigger_before_point(buf: &Buffer) -> Option<(usize, String)> {
     if start == point {
         None
     } else {
-        Some((start, buf.text.slice_to_string(start, point)))
+        Some((start, buf.text.slice(start, point)))
     }
 }
 
 fn line_indent(buf: &Buffer, pos: usize) -> String {
-    let line = buf.text.byte_to_line(pos.min(buf.text.len()));
+    let line = buf.text.pos_to_line(pos.min(buf.text.len_chars()));
     let line_start = buf.text.line_start(line);
     let mut end = line_start;
     let line_end = buf.text.line_range(line).1;
     while end < line_end {
         match buf.text.char_at(end) {
-            Some(' ' | '\t') => end = buf.text.next_char_boundary(end),
+            Some(' ' | '\t') => end = (end + 1).min(buf.text.len_chars()),
             _ => break,
         }
     }
-    buf.text.slice_to_string(line_start, end)
+    buf.text.slice(line_start, end)
 }
 
 fn indent_body(body: &str, indent: &str) -> String {
@@ -274,7 +284,7 @@ pub fn expand_trigger(buf: &mut Buffer, mode: ModeId, snippets: &SnippetBook) ->
     buf.undo.push_boundary();
     buf.delete(start, end);
     buf.insert(start, &formatted, false);
-    buf.point = start + formatted.len();
+    buf.point = start + formatted.chars().count();
     true
 }
 
@@ -290,7 +300,7 @@ pub fn insert_body(buf: &mut Buffer, body: &str) -> bool {
     buf.undo.break_undo_chain();
     buf.undo.push_boundary();
     buf.insert(at, &formatted, false);
-    buf.point = at + formatted.len();
+    buf.point = at + formatted.chars().count();
     true
 }
 

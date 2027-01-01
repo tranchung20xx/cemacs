@@ -326,7 +326,12 @@ fn kind_color(theme: &Theme, kind: ErrorKind) -> Color {
 /// Find a compiler-style severity word after a parsed location, e.g.
 /// `file:12:5: error: ...`. Requires the word to follow a colon so ordinary
 /// grep match text containing "error" is not treated as a severity marker.
-fn find_severity_span(line: &str, from: usize, needle: &str) -> Option<(usize, usize)> {
+fn find_severity_span(line: &str, from_char: usize, needle: &str) -> Option<(usize, usize)> {
+    let from = line
+        .char_indices()
+        .nth(from_char)
+        .map(|(i, _)| i)
+        .unwrap_or(line.len());
     let mut search = from.min(line.len());
     while let Some(off) = line[search..].find(needle) {
         let start = search + off;
@@ -336,7 +341,10 @@ fn find_severity_span(line: &str, from: usize, needle: &str) -> Option<(usize, u
             None => true,
         };
         if after_ok && line[..start].trim_end().ends_with(':') {
-            return Some((start, end));
+            return Some((
+                crate::buffer::str_byte_to_char(line, start),
+                crate::buffer::str_byte_to_char(line, end),
+            ));
         }
         search = end;
     }
@@ -346,6 +354,7 @@ fn find_severity_span(line: &str, from: usize, needle: &str) -> Option<(usize, u
 pub struct Renderer {
     buf: ScreenBuf,
     pub theme: Theme,
+    line_scratch: String,
 }
 
 impl Renderer {
@@ -354,6 +363,7 @@ impl Renderer {
         Self {
             buf: ScreenBuf::new(width, height, theme.fg, theme.bg),
             theme,
+            line_scratch: String::new(),
         }
     }
 
@@ -523,16 +533,17 @@ impl Renderer {
             .unwrap_or_default();
 
         let buf = editor.buffers.iter_mut().find(|b| b.id == win.buffer_id)?;
+        let mut line_scratch = std::mem::take(&mut self.line_scratch);
         let total_lines = buf.text.line_count();
-        let top = buf.pin(win.top_pin).min(buf.text.len());
-        let top_line = buf.text.byte_to_line(top);
+        let top = buf.pin(win.top_pin).min(buf.text.len_chars());
+        let top_line = buf.text.pos_to_line(top);
         let point = if is_active {
             buf.point
         } else {
             buf.pin(win.point_pin)
         }
-        .min(buf.text.len());
-        let pt_line = buf.text.byte_to_line(point);
+        .min(buf.text.len_chars());
+        let pt_line = buf.text.pos_to_line(point);
         let region = if is_active { buf.active_region() } else { None };
         let tab_width = buf.tab_width.max(1);
         let mode = buf.major_mode;
@@ -541,10 +552,10 @@ impl Renderer {
         let content_x = rect.x + gutter_w;
         let content_w = rect.width.saturating_sub(gutter_w);
         let pt_col = {
-            let (ls, le) = buf.text.line_range(pt_line);
-            let line_text = buf.text.slice_to_string(ls, le);
+            let ls = buf.text.line_start(pt_line);
+            buf.text.append_line_into(pt_line, &mut line_scratch);
             layout::point_visual_position(
-                &line_text,
+                &line_scratch,
                 point.saturating_sub(ls),
                 content_w,
                 tab_width,
@@ -568,7 +579,8 @@ impl Renderer {
             let (_, l_end_nl) = buf.text.line_range_with_nl(line_idx);
             let newline_in_region = l_end_nl > l_end
                 && region.is_some_and(|(rs, re)| rs <= l_end && l_end < re);
-            let line_str = buf.text.slice_to_string(l_start, l_end);
+            buf.text.append_line_into(line_idx, &mut line_scratch);
+            let line_str = line_scratch.as_str();
             let spans = buf.syntax_spans_at(line_idx);
             let compile_style = if mode == ModeId::Compilation {
                 compile_errors
@@ -589,7 +601,8 @@ impl Renderer {
             };
             // Precompute compilation-mode line-level accents (headers,
             // started command, finished/abnormal status, leading severity).
-            let line_lead = line_str.len() - line_str.trim_start().len();
+            let line_char_len = line_str.chars().count();
+            let line_lead = line_char_len - line_str.trim_start().chars().count();
             let line_trimmed = line_str.trim_start();
             let mut line_whole_style: Option<(Color, bool)> = None;
             let mut start_prefix_end = 0usize;
@@ -607,13 +620,13 @@ impl Renderer {
                     } else {
                         "Grep started:"
                     };
-                    start_prefix_end = line_lead + prefix.len();
-                    let rest = &line_trimmed[prefix.len()..];
+                    let prefix_len = prefix.chars().count();
+                    start_prefix_end = line_lead + prefix_len;
+                    let rest: String = line_trimmed.chars().skip(prefix_len).collect();
                     let cmd_off = rest
-                        .char_indices()
-                        .find(|(_, c)| !c.is_whitespace())
-                        .map(|(i, _)| i)
-                        .unwrap_or(rest.len());
+                        .chars()
+                        .position(|c| !c.is_whitespace())
+                        .unwrap_or(rest.chars().count());
                     start_cmd_start = start_prefix_end + cmd_off;
                 } else if line_trimmed.starts_with("Grep finished with no matches")
                     || line_trimmed.starts_with("Compilation killed")
@@ -644,14 +657,14 @@ impl Renderer {
                         ErrorKind::Warning => "warning",
                         ErrorKind::Note => "note",
                     };
-                    let from = info.span.1.min(line_str.len());
+                    let from = info.span.1.min(line_char_len);
                     severity_span = find_severity_span(&line_str, from, needle);
                 }
             }
             let rows = layout::layout_line_rows(&line_str, content_w, tab_width, truncate);
             let start_row_idx = if line_idx == top_line {
-                let off = top.saturating_sub(l_start).min(line_str.len());
-                layout::row_index_for_byte(&rows, off)
+                let off = top.saturating_sub(l_start).min(line_char_len);
+                layout::row_index_for_pos(&rows, off)
             } else {
                 0
             };
@@ -708,19 +721,23 @@ impl Renderer {
 
                 if content_w > 0 {
                     let span = rows[row_idx];
-                    let row_text = &line_str[span.start_byte..span.end_byte];
+                    let row_text: String = line_str
+                        .chars()
+                        .skip(span.start)
+                        .take(span.end.saturating_sub(span.start))
+                        .collect();
                     let mut col: u16 = 0;
                     let mut span_idx = 0usize;
                     let mut ansi_idx = 0usize;
-                    let mut byte_in_line = span.start_byte;
+                    let mut char_in_line = span.start;
                     for ch in row_text.chars() {
-                        let abs_byte = l_start + byte_in_line;
-                        while span_idx < spans.len() && spans[span_idx].end <= byte_in_line {
+                        let abs_byte = l_start + char_in_line;
+                        while span_idx < spans.len() && spans[span_idx].end <= char_in_line {
                             span_idx += 1;
                         }
                         let tok_kind = if span_idx < spans.len()
-                            && spans[span_idx].start <= byte_in_line
-                            && byte_in_line < spans[span_idx].end
+                            && spans[span_idx].start <= char_in_line
+                            && char_in_line < spans[span_idx].end
                         {
                             spans[span_idx].kind
                         } else {
@@ -737,27 +754,27 @@ impl Renderer {
                         );
                         let mut underline = false;
                         if let Some(info) = compile_style {
-                            if byte_in_line >= info.span.0 && byte_in_line < info.span.1 {
+                            if char_in_line >= info.span.0 && char_in_line < info.span.1 {
                                 underline = true;
                                 fg = theme.comment_fg;
                             }
-                            if byte_in_line >= info.path_span.0
-                                && byte_in_line < info.path_span.1
+                            if char_in_line >= info.path_span.0
+                                && char_in_line < info.path_span.1
                             {
                                 fg = theme.dir_fg;
                                 bold = true;
-                            } else if (byte_in_line >= info.line_span.0
-                                && byte_in_line < info.line_span.1)
+                            } else if (char_in_line >= info.line_span.0
+                                && char_in_line < info.line_span.1)
                                 || info.col_span.is_some_and(|(s, e)| {
-                                    byte_in_line >= s && byte_in_line < e
+                                    char_in_line >= s && char_in_line < e
                                 })
                             {
                                 fg = theme.number_fg;
                             }
                         }
                         if let Some((s, e)) = severity_span
-                            && byte_in_line >= s
-                            && byte_in_line < e
+                            && char_in_line >= s
+                            && char_in_line < e
                             && let Some(info) = compile_style
                         {
                             fg = kind_color(&theme, info.kind);
@@ -768,28 +785,28 @@ impl Renderer {
                             bold = bold2;
                         }
                         if start_prefix_end > 0 {
-                            if byte_in_line < start_prefix_end {
+                            if char_in_line < start_prefix_end {
                                 fg = theme.comment_fg;
                                 bold = false;
-                            } else if byte_in_line >= start_cmd_start {
+                            } else if char_in_line >= start_cmd_start {
                                 fg = theme.string_fg;
                                 bold = false;
                             }
                         }
                         if let Some((s, e, kind)) = leading_severity
-                            && byte_in_line >= s
-                            && byte_in_line < e
+                            && char_in_line >= s
+                            && char_in_line < e
                         {
                             fg = kind_color(&theme, kind);
                             bold = true;
                         }
                         while ansi_idx < ansi_spans.len()
-                            && ansi_spans[ansi_idx].end <= byte_in_line
+                            && ansi_spans[ansi_idx].end <= char_in_line
                         {
                             ansi_idx += 1;
                         }
                         if ansi_idx < ansi_spans.len()
-                            && ansi_spans[ansi_idx].start <= byte_in_line
+                            && ansi_spans[ansi_idx].start <= char_in_line
                         {
                             let st = ansi_spans[ansi_idx].style;
                             if let Some(c) = st.fg {
@@ -911,7 +928,7 @@ impl Renderer {
                             );
                         }
                         col = col.saturating_add(disp_w);
-                        byte_in_line += ch.len_utf8();
+                        char_in_line += 1;
                     }
 
                     // Emacs-like full-line region highlight: when the newline
@@ -1009,6 +1026,7 @@ impl Renderer {
         self.buf.put_str(rect.x, ml_y, rect.width, &fill, ml_fg, ml_bg, false);
         self.buf.put_str(rect.x, ml_y, rect.width, &modeline, ml_fg, ml_bg, is_active);
 
+        self.line_scratch = line_scratch;
         Some(cursor_pos)
     }
 
@@ -1169,7 +1187,7 @@ impl Renderer {
                 .chars()
                 .map(|c| c.width().unwrap_or(1))
                 .sum::<usize>();
-            let before_pt = mini.input.slice_to_string(0, mini.point);
+            let before_pt = mini.input.slice(0, mini.point);
             let input_w = before_pt
                 .chars()
                 .map(|c| c.width().unwrap_or(1))

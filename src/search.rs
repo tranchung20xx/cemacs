@@ -1,5 +1,46 @@
 use regex::{Regex, RegexBuilder};
 
+use crate::buffer::str_char_to_byte;
+
+/// Emacs smart-case: only treat a query as case-sensitive when it contains an
+/// uppercase character.
+fn is_smart_case_insensitive(query: &str) -> bool {
+    !query.chars().any(char::is_uppercase)
+}
+
+/// Convert sorted, non-overlapping byte ranges in `text` to char ranges in
+/// one forward pass without allocating a per-char boundary table.
+fn byte_ranges_to_chars(text: &str, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if text.is_ascii() {
+        return ranges.to_vec();
+    }
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut chars = text.char_indices();
+    let mut next = chars.next();
+    let mut char_idx = 0usize;
+    for &(start_byte, end_byte) in ranges {
+        while let Some((byte_idx, _)) = next {
+            if byte_idx < start_byte {
+                next = chars.next();
+                char_idx += 1;
+            } else {
+                break;
+            }
+        }
+        let start_char = char_idx;
+        while let Some((byte_idx, _)) = next {
+            if byte_idx < end_byte {
+                next = chars.next();
+                char_idx += 1;
+            } else {
+                break;
+            }
+        }
+        out.push((start_char, char_idx));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchDir {
     Forward,
@@ -62,48 +103,33 @@ impl ISearchState {
         p
     }
 
-    pub fn recompute(&mut self, text: &str, anchor: usize, advance_same: bool) -> Option<usize> {
+    /// True when this search can scan the rope directly without a full
+    /// buffer snapshot (literal ASCII or case-sensitive literal).
+    pub fn can_use_rope_search(&self) -> bool {
+        !self.is_regex && self.query.is_ascii() && !is_smart_case_insensitive(&self.query)
+    }
+
+    fn reset_recompute(&mut self) -> Option<(usize, usize)> {
         let prev_match = self.current_match();
         self.matches.clear();
         self.current_idx = None;
         self.wrapped = false;
         self.failing = false;
+        prev_match
+    }
 
-        if self.query.is_empty() {
-            return Some(self.origin_point);
-        }
-
-        let needs_compile = !matches!(
-            &self.compiled,
-            Some(c) if c.query == self.query && c.is_regex == self.is_regex
-        );
-        if needs_compile {
-            let query = self.query.clone();
-            let is_regex = self.is_regex;
-            let regex = build_regex(&query, is_regex);
-            self.compiled = Some(CompiledSearch {
-                query,
-                is_regex,
-                regex,
-            });
-        }
-        let new_matches: Vec<(usize, usize)> = {
-            let Some(re) = self.compiled.as_ref().and_then(|c| c.regex.as_ref()) else {
-                self.failing = true;
-                return None;
-            };
-            re.find_iter(text)
-                .filter(|m| m.start() != m.end())
-                .map(|m| (m.start(), m.end()))
-                .collect()
-        };
-        self.matches = new_matches;
-
+    fn select_match(
+        &mut self,
+        matches: Vec<(usize, usize)>,
+        prev_match: Option<(usize, usize)>,
+        anchor: usize,
+        advance_same: bool,
+    ) -> Option<usize> {
+        self.matches = matches;
         if self.matches.is_empty() {
             self.failing = true;
             return None;
         }
-
         let idx = match self.dir {
             SearchDir::Forward => {
                 let start_from = if advance_same {
@@ -144,13 +170,69 @@ impl ISearchState {
                 }
             }
         };
-
         self.current_idx = Some(idx);
         let (s, e) = self.matches[idx];
         Some(match self.dir {
             SearchDir::Forward => e,
             SearchDir::Backward => s,
         })
+    }
+
+    pub fn recompute_literal(
+        &mut self,
+        buf: &crate::buffer::TextBuffer,
+        anchor: usize,
+        advance_same: bool,
+    ) -> Option<usize> {
+        let prev_match = self.reset_recompute();
+        if self.query.is_empty() {
+            return Some(self.origin_point);
+        }
+        let case_insensitive = is_smart_case_insensitive(&self.query);
+        let matches = buf
+            .find_literal_matches_from(&self.query, 0, case_insensitive)
+            .unwrap_or_default();
+        self.select_match(matches, prev_match, anchor, advance_same)
+    }
+
+    pub fn recompute(&mut self, text: &str, anchor: usize, advance_same: bool) -> Option<usize> {
+        let prev_match = self.reset_recompute();
+        if self.query.is_empty() {
+            return Some(self.origin_point);
+        }
+        let needs_compile = !matches!(
+            &self.compiled,
+            Some(c) if c.query == self.query && c.is_regex == self.is_regex
+        );
+        if needs_compile {
+            let query = self.query.clone();
+            let is_regex = self.is_regex;
+            let regex = build_regex(&query, is_regex);
+            self.compiled = Some(CompiledSearch {
+                query,
+                is_regex,
+                regex,
+            });
+        }
+        let raw: Vec<(usize, usize)> = if !self.is_regex
+            && !is_smart_case_insensitive(&self.query)
+        {
+            text.match_indices(&self.query)
+                .filter(|(_, m)| !m.is_empty())
+                .map(|(start, m)| (start, start + m.len()))
+                .collect()
+        } else {
+            let Some(re) = self.compiled.as_ref().and_then(|c| c.regex.as_ref()) else {
+                self.failing = true;
+                return None;
+            };
+            re.find_iter(text)
+                .filter(|m| m.start() != m.end())
+                .map(|m| (m.start(), m.end()))
+                .collect()
+        };
+        let matches = byte_ranges_to_chars(text, &raw);
+        self.select_match(matches, prev_match, anchor, advance_same)
     }
 
     pub fn current_match(&self) -> Option<(usize, usize)> {
@@ -190,13 +272,16 @@ impl QueryReplaceState {
 
     pub fn find_next(&mut self, text: &str, from: usize) -> Option<(usize, usize)> {
         let re = self.regex.as_ref()?;
-        let mut from = from.min(text.len());
-        while from > 0 && !text.is_char_boundary(from) {
-            from -= 1;
-        }
-        let found = re
-            .find(&text[from..])
-            .map(|m| (from + m.start(), from + m.end()));
+        let char_len = text.chars().count();
+        let from_char = from.min(char_len);
+        let from_byte = str_char_to_byte(text, from_char);
+        let found = re.find(&text[from_byte..]).map(|m| {
+            let abs_start = from_byte + m.start();
+            let abs_end = from_byte + m.end();
+            let start_char = from_char + text[from_byte..abs_start].chars().count();
+            let end_char = start_char + text[abs_start..abs_end].chars().count();
+            (start_char, end_char)
+        });
         self.current = found;
         found
     }
@@ -216,10 +301,8 @@ impl QueryReplaceState {
     /// single pass. Returns the replacement suffix and the number of matches.
     pub fn replace_all_from(&self, text: &str, start: usize) -> Option<(String, usize)> {
         let re = self.regex.as_ref()?;
-        let mut start = start.min(text.len());
-        while start > 0 && !text.is_char_boundary(start) {
-            start -= 1;
-        }
+        let char_len = text.chars().count();
+        let start = str_char_to_byte(text, start.min(char_len));
         let rest = &text[start..];
         let count = re.find_iter(rest).count();
         if self.is_regex {
@@ -241,7 +324,7 @@ impl QueryReplaceState {
 
 /// Smart case-folding regex builder (case-insensitive unless query contains uppercase).
 pub fn build_regex(query: &str, is_regex: bool) -> Option<Regex> {
-    let smart_case_insensitive = !query.chars().any(|c| c.is_uppercase());
+    let smart_case_insensitive = is_smart_case_insensitive(query);
     let pattern = if is_regex {
         query.to_string()
     } else {

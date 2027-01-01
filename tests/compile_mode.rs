@@ -203,7 +203,7 @@ fn compilation_streams_output_and_jumps_to_error() {
     assert_eq!(ed.active_buffer().path.as_deref(), Some(src.as_path()));
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!((line + 1, col + 1), (3, 2));
 
@@ -240,7 +240,7 @@ fn compilation_navigation_keys_stay_in_buffer_and_ret_jumps_to_source() {
 
     let point_for_line = |ed: &mut Editor, line: usize| {
         let buf = ed.active_buffer_mut();
-        buf.text.line_col_to_byte(line, 0)
+        buf.text.line_col_to_pos(line, 0)
     };
     let expected0 = point_for_line(&mut ed, errors[0].buf_line);
     let expected1 = point_for_line(&mut ed, errors[1].buf_line);
@@ -278,7 +278,7 @@ fn compilation_navigation_keys_stay_in_buffer_and_ret_jumps_to_source() {
     assert_eq!(ed.active_buffer().path.as_deref(), Some(src.as_path()));
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!((line + 1, col + 1), (2, 3));
 
@@ -306,7 +306,7 @@ fn meta_g_n_still_jumps_to_source_location() {
     assert_eq!(ed.active_buffer().path.as_deref(), Some(src.as_path()));
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!((line + 1, col + 1), (4, 2));
 

@@ -1,18 +1,10 @@
+mod common;
+use common::type_str;
 use cemacs::display::{Color, Renderer};
 use cemacs::editor::Editor;
 use cemacs::keymap::{Key, KeyStroke};
 use cemacs::modes::ModeId;
 use cemacs::theme::{Theme, theme_by_name, theme_names};
-
-fn type_str(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        if c == '\n' {
-            ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
-        } else {
-            ed.handle_key(KeyStroke::char(c));
-        }
-    }
-}
 
 #[test]
 fn builtin_themes_have_distinct_colors_and_names() {

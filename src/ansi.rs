@@ -137,7 +137,7 @@ fn push_span(spans: &mut Vec<AnsiSpan>, start: usize, end: usize, style: AnsiSty
 }
 
 /// Parse one output line, stripping ANSI escape sequences and returning the
-/// clean text plus styled byte spans relative to that clean text. `state`
+/// clean text plus styled char spans relative to that clean text. `state`
 /// carries the active SGR style across lines.
 pub fn parse_ansi_line(input: &str, state: &mut AnsiStyle) -> (String, Vec<AnsiSpan>) {
     let bytes = input.as_bytes();
@@ -224,6 +224,10 @@ pub fn parse_ansi_line(input: &str, state: &mut AnsiStyle) -> (String, Vec<AnsiS
     }
 
     flush(out.len(), &mut spans, &mut seg_start, current);
+    for span in &mut spans {
+        span.start = crate::buffer::str_byte_to_char(&out, span.start);
+        span.end = crate::buffer::str_byte_to_char(&out, span.end);
+    }
     *state = current;
     (out, spans)
 }

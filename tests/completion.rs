@@ -1,3 +1,5 @@
+mod common;
+use common::type_chars as type_keys;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,16 +30,6 @@ fn enter() -> KeyStroke {
 
 fn meta_tab() -> KeyStroke {
     KeyStroke::new(false, true, false, Key::Tab)
-}
-
-fn ctrl_meta_i() -> KeyStroke {
-    KeyStroke::ctrl_meta('i')
-}
-
-fn type_keys(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        ed.handle_key(KeyStroke::char(c));
-    }
 }
 
 fn editor_with(mode: ModeId, content: &str, point: usize) -> Editor {
@@ -90,7 +82,8 @@ fn keyword_sources_available_for_programming_modes() {
         (ModeId::Json, "tru", "true"),
     ] {
         let mut ed = editor_with(mode, content, content.len());
-        ed.handle_key(ctrl_meta_i());
+        // C-M-i canonicalizes to M-TAB (the completion-at-point binding).
+        ed.handle_key(meta_tab());
         let popup = ed.completion.as_ref().expect("popup should open");
         assert!(
             popup.candidates.iter().any(|c| c.value == expected),

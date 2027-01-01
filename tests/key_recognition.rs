@@ -182,6 +182,29 @@ fn key_sequence_notation_parser() {
         ]
     );
     assert!(parse_emacs_key_sequence("not-a-key!!").is_none());
+    assert_eq!(
+        parse_emacs_key_sequence(r#"C-> C-< C-" C-: C-c l C-c C-< M-^"#).unwrap(),
+        vec![
+            KeyStroke::ctrl('>'),
+            KeyStroke::ctrl('<'),
+            KeyStroke::ctrl('"'),
+            KeyStroke::ctrl(':'),
+            KeyStroke::ctrl('c'),
+            KeyStroke::char('l'),
+            KeyStroke::ctrl('c'),
+            KeyStroke::ctrl('<'),
+            KeyStroke::meta('^'),
+        ]
+    );
+}
+
+#[test]
+fn ctrl_shift_symbol_keys_decode_to_multiple_cursor_chords() {
+    let rec = KeyRecognizer::default();
+    assert_eq!(decode_with(&rec, b"\x1b[46:62;6u"), vec![KeyStroke::ctrl('>')]);
+    assert_eq!(decode_with(&rec, b"\x1b[44:60;6u"), vec![KeyStroke::ctrl('<')]);
+    assert_eq!(decode_with(&rec, b"\x1b[39:34;6u"), vec![KeyStroke::ctrl('"')]);
+    assert_eq!(decode_with(&rec, b"\x1b[59:58;6u"), vec![KeyStroke::ctrl(':')]);
 }
 
 #[test]

@@ -7,3 +7,4 @@
 - LLM dont need to add command to save token
 - noted.md sync with doded.md and reverse
 - use the model in llama server in localhost to do some lighweight work to reduce token usage as much as possible
+- benmark with the sqlite almagatron before update a new edior features to make sure that not too slow

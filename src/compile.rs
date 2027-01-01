@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -86,6 +86,39 @@ impl CompilationProcess {
 pub enum CompilationKind {
     Compile,
     Grep,
+    Shell,
+    AsyncShell,
+}
+
+impl CompilationKind {
+    pub fn buffer_name(self) -> &'static str {
+        match self {
+            CompilationKind::Compile | CompilationKind::Grep => "*compilation*",
+            CompilationKind::Shell => "*Shell Command Output*",
+            CompilationKind::AsyncShell => "*Async Shell Command*",
+        }
+    }
+
+    pub fn started_label(self) -> &'static str {
+        match self {
+            CompilationKind::Compile => "Compilation started",
+            CompilationKind::Grep => "Grep started",
+            CompilationKind::Shell => "Shell command started",
+            CompilationKind::AsyncShell => "Async shell command started",
+        }
+    }
+
+    pub fn running_label(self) -> &'static str {
+        match self {
+            CompilationKind::Compile => "Compiling",
+            CompilationKind::Grep => "Searching",
+            CompilationKind::Shell | CompilationKind::AsyncShell => "Running",
+        }
+    }
+
+    pub fn parses_diagnostics(self) -> bool {
+        matches!(self, CompilationKind::Compile | CompilationKind::Grep)
+    }
 }
 
 pub struct CompilationState {
@@ -120,7 +153,7 @@ impl CompilationState {
     }
 }
 
-fn shell_quote(s: &str) -> String {
+pub fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for c in s.chars() {
@@ -143,7 +176,7 @@ pub fn grep_find_command(pattern: &str) -> String {
     )
 }
 
-pub fn spawn_compilation(command: &str, dir: &Path) -> Result<CompilationProcess, String> {
+fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("cmd");
@@ -161,6 +194,11 @@ pub fn spawn_compilation(command: &str, dir: &Path) -> Result<CompilationProcess
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    cmd
+}
+
+pub fn spawn_compilation(command: &str, dir: &Path) -> Result<CompilationProcess, String> {
+    let mut cmd = shell_command(command);
     // Merge stdout and stderr into one pipe so output reaches the
     // compilation buffer in the same order the process wrote it.
     let (reader, writer) = os_pipe::pipe().map_err(|e| format!("Failed to create pipe: {e}"))?;
@@ -225,12 +263,67 @@ pub fn spawn_compilation(command: &str, dir: &Path) -> Result<CompilationProcess
     Ok(CompilationProcess { rx, child_pid })
 }
 
+pub struct ShellOutput {
+    pub text: String,
+    pub exit_code: Option<i32>,
+}
+
+/// Run a shell command synchronously in `dir`, capturing merged stdout and
+/// stderr in write order.
+pub fn run_shell_command_sync(command: &str, dir: &Path) -> Result<ShellOutput, String> {
+    let mut cmd = shell_command(command);
+    let (mut reader, writer) = os_pipe::pipe().map_err(|e| format!("Failed to create pipe: {e}"))?;
+    let err_writer = writer
+        .try_clone()
+        .map_err(|e| format!("Failed to clone pipe: {e}"))?;
+    let mut child = cmd
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(err_writer))
+        .spawn()
+        .map_err(|e| format!("Failed to spawn '{command}': {e}"))?;
+    drop(cmd);
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read command output: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed to wait for '{command}': {e}"))?;
+    Ok(ShellOutput {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        exit_code: status.code(),
+    })
+}
+
 /// Parse common compiler diagnostic formats:
 /// - Rustc: `  --> src/main.rs:12:5`
 /// - GCC/Clang/generic: `path/to/file.rs:12:5: error: ...` / `warning:` / `note:`
 /// - Short: `path/to/file.rs:12: ...`
 /// - Python: `  File "script.py", line 17`
+/// Parse a compiler diagnostic line. Returned highlight spans are char
+/// offsets into `line`.
 pub fn parse_diagnostic_line(
+    line: &str,
+    buf_line: usize,
+    base_dir: &Path,
+) -> Option<CompilationError> {
+    let mut err = parse_diagnostic_line_bytes(line, buf_line, base_dir)?;
+    let conv = |(a, b): (usize, usize)| {
+        (
+            crate::buffer::str_byte_to_char(line, a),
+            crate::buffer::str_byte_to_char(line, b),
+        )
+    };
+    err.span = conv(err.span);
+    err.path_span = conv(err.path_span);
+    err.line_span = conv(err.line_span);
+    err.col_span = err.col_span.map(conv);
+    Some(err)
+}
+
+fn parse_diagnostic_line_bytes(
     line: &str,
     buf_line: usize,
     base_dir: &Path,

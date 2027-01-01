@@ -1,9 +1,7 @@
+mod common;
+use common::press;
 use cemacs::editor::Editor;
 use cemacs::keymap::{KeyStroke};
-
-fn press(ed: &mut Editor, key: KeyStroke) {
-    ed.handle_key(key);
-}
 
 #[test]
 fn m_n_and_m_p_move_line_keeping_cursor_column() {

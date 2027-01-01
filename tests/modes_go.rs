@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use cemacs::modes::{LexState, ModeId, TokenKind, detect_mode, highlight_line};
+use cemacs::modes::{ModeId, TokenKind, detect_mode};
+use cemacs::syntax::{SyntaxState, highlight_line};
 
 #[test]
 fn go_extension_detection_and_mode_metadata() {
@@ -13,7 +14,7 @@ fn go_extension_detection_and_mode_metadata() {
 #[test]
 fn go_highlighting_keywords_comments_strings_and_runes() {
     let line = "func main() { // hi";
-    let (spans, _) = highlight_line(ModeId::Go, line, LexState::default());
+    let (spans, _) = highlight_line(ModeId::Go, line, SyntaxState::default_for_mode(ModeId::Go));
     assert!(
         spans
             .iter()
@@ -26,7 +27,7 @@ fn go_highlighting_keywords_comments_strings_and_runes() {
     );
 
     let line = "s := \"hi\" + `raw` + 'x'";
-    let (spans, _) = highlight_line(ModeId::Go, line, LexState::default());
+    let (spans, _) = highlight_line(ModeId::Go, line, SyntaxState::default_for_mode(ModeId::Go));
     let strings: Vec<&str> = spans
         .iter()
         .filter(|s| s.kind == TokenKind::String)
@@ -38,8 +39,7 @@ fn go_highlighting_keywords_comments_strings_and_runes() {
 #[test]
 fn go_raw_strings_span_lines() {
     let line = "x := `line1";
-    let (spans, state) = highlight_line(ModeId::Go, line, LexState::default());
-    assert!(state.in_raw_string);
+    let (spans, state) = highlight_line(ModeId::Go, line, SyntaxState::default_for_mode(ModeId::Go));
     assert!(
         spans
             .iter()
@@ -47,8 +47,7 @@ fn go_raw_strings_span_lines() {
     );
 
     let next = "line2` + y";
-    let (spans, state) = highlight_line(ModeId::Go, next, state);
-    assert!(!state.in_raw_string);
+    let (spans, _state) = highlight_line(ModeId::Go, next, state);
     assert!(
         spans
             .iter()

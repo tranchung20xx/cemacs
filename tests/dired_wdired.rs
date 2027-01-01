@@ -1,3 +1,5 @@
+mod common;
+use common::type_str;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -20,16 +22,6 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn type_str(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        if c == '\n' {
-            ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
-        } else {
-            ed.handle_key(KeyStroke::char(c));
-        }
-    }
-}
-
 fn dired_line_of(ed: &Editor, name: &str) -> usize {
     ed.active_buffer()
         .dired
@@ -46,7 +38,7 @@ fn point_at_dired_name(ed: &mut Editor, name: &str) {
     let line = dired_line_of(ed, name);
     let buf = ed.active_buffer_mut();
     let (s, e) = buf.text.line_range(line);
-    let line_text = buf.text.slice_to_string(s, e);
+    let line_text = buf.text.slice(s, e);
     let col = cemacs::dired::entry_name_col(&line_text)
         .unwrap_or(cemacs::dired::NAME_COL);
     buf.point = (s + col).min(e);
@@ -308,7 +300,7 @@ fn dired_auto_revert_updates_external_changes_and_preserves_point() {
     point_at_dired_name(&mut ed, "b.txt");
     let (b_line, _) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     // Mark b.txt in the dired state; the auto-refresh should preserve marks.
     ed.active_buffer_mut()
@@ -330,7 +322,7 @@ fn dired_auto_revert_updates_external_changes_and_preserves_point() {
     assert!(!text.contains("a.txt"));
     let (new_line, new_col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(new_line, b_line - 1);
     assert_eq!(new_col, cemacs::dired::NAME_COL);
@@ -368,7 +360,7 @@ fn dired_vertical_motion_snaps_to_filename_column() {
     assert_eq!(
         {
             let buf = ed.active_buffer_mut();
-            buf.text.byte_to_line_col(buf.point).1
+            buf.text.pos_to_line_col(buf.point).1
         },
         cemacs::dired::NAME_COL
     );
@@ -378,7 +370,7 @@ fn dired_vertical_motion_snaps_to_filename_column() {
     ed.handle_key(KeyStroke::new(false, false, false, Key::Down));
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(line, 1);
     assert_eq!(col, cemacs::dired::NAME_COL);
@@ -389,7 +381,7 @@ fn dired_vertical_motion_snaps_to_filename_column() {
     ed.handle_key(KeyStroke::ctrl('n'));
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(line, 2);
     assert_eq!(col, cemacs::dired::NAME_COL);
@@ -399,7 +391,7 @@ fn dired_vertical_motion_snaps_to_filename_column() {
     ed.handle_key(KeyStroke::new(false, false, false, Key::Up));
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(line, 1);
     assert_eq!(col, cemacs::dired::NAME_COL);
@@ -408,7 +400,7 @@ fn dired_vertical_motion_snaps_to_filename_column() {
     ed.handle_key(KeyStroke::ctrl('p'));
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(line, 0);
     assert_eq!(col, 0);
@@ -485,7 +477,7 @@ fn dired_jump_and_point_on_filename() {
     ed.open_directory(&sub).unwrap();
     let (_, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(col, cemacs::dired::NAME_COL);
 
@@ -493,7 +485,7 @@ fn dired_jump_and_point_on_filename() {
     ed.handle_key(KeyStroke::char('n'));
     let (_, col2) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(col2, cemacs::dired::NAME_COL);
 
@@ -504,7 +496,7 @@ fn dired_jump_and_point_on_filename() {
     assert_eq!(ed.active_buffer().major_mode, ModeId::Dired);
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(col, cemacs::dired::NAME_COL);
     let line_str = ed.active_buffer_mut().text.line_text(line);
@@ -515,7 +507,7 @@ fn dired_jump_and_point_on_filename() {
     ed.handle_key(KeyStroke::ctrl('j'));
     let (line, col) = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line_col(buf.point)
+        buf.text.pos_to_line_col(buf.point)
     };
     assert_eq!(col, cemacs::dired::NAME_COL);
     let line_str = ed.active_buffer_mut().text.line_text(line);
@@ -582,7 +574,7 @@ fn dired_mark_updates_in_place_without_rebuilding_buffer() {
     let next_line = dired_line_of(&ed, "b.txt");
     let pt_line = {
         let buf = ed.active_buffer_mut();
-        buf.text.byte_to_line(buf.point)
+        buf.text.pos_to_line(buf.point)
     };
     assert_eq!(pt_line, next_line);
 

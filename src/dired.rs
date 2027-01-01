@@ -532,29 +532,29 @@ pub fn format_entry_line(entry: &DiredEntry) -> String {
     }
 }
 
-/// Byte offset where the filename begins in a dired entry line. Handles a
+/// Char offset where the filename begins in a dired entry line. Handles a
 /// size field wider than its nominal width of 8.
 pub fn entry_name_col(line: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
-    if bytes.len() < 14 || bytes.get(1) != Some(&b' ') || bytes.get(12) != Some(&b' ') {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() < 14 || chars[1] != ' ' || chars[12] != ' ' {
         return None;
     }
     let mut i = 13usize;
-    while i < bytes.len() && bytes[i] == b' ' {
+    while i < chars.len() && chars[i] == ' ' {
         i += 1;
     }
     let size_start = i;
-    while i < bytes.len() && bytes[i] != b' ' {
+    while i < chars.len() && chars[i] != ' ' {
         i += 1;
     }
     if i == size_start {
         return None;
     }
-    while i < bytes.len() && bytes[i] == b' ' {
+    while i < chars.len() && chars[i] == ' ' {
         i += 1;
     }
     let date_end = i.checked_add(12)?;
-    if date_end >= bytes.len() || bytes[date_end] != b' ' {
+    if date_end >= chars.len() || chars[date_end] != ' ' {
         return None;
     }
     Some(date_end + 1)
@@ -564,8 +564,9 @@ pub fn entry_name_col(line: &str) -> Option<usize> {
 /// Layout: `{mark} {perms:10} {size:>8} {Mon DD HH:MM} {name}[ -> target]`
 pub fn parse_wdired_line(line: &str) -> Option<(String, String, Option<String>)> {
     let name_col = entry_name_col(line)?;
-    let perms = line.get(2..12)?.to_string();
-    let rest = line.get(name_col..)?;
+    let chars: Vec<char> = line.chars().collect();
+    let perms: String = chars.get(2..12)?.iter().collect();
+    let rest: String = chars.get(name_col..)?.iter().collect();
     if rest.is_empty() {
         return None;
     }

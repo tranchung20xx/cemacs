@@ -1,5 +1,7 @@
+mod common;
+use common::type_str;
 use cemacs::editor::Editor;
-use cemacs::keymap::{Key, KeyStroke};
+use cemacs::keymap::KeyStroke;
 
 fn editor_with(content: &str, point: usize) -> Editor {
     let mut ed = Editor::new(80, 24);
@@ -7,16 +9,6 @@ fn editor_with(content: &str, point: usize) -> Editor {
     buf.set_content(content);
     buf.point = point;
     ed
-}
-
-fn type_str(ed: &mut Editor, s: &str) {
-    for c in s.chars() {
-        if c == '\n' {
-            ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
-        } else {
-            ed.handle_key(KeyStroke::char(c));
-        }
-    }
 }
 
 #[test]
@@ -54,13 +46,13 @@ fn duplicates_final_empty_line() {
 
 #[test]
 fn preserves_utf8_column() {
-    // "é" is 2 bytes; line 2 "héllo" starts at byte 2; point after "é" at byte 5.
-    let mut ed = editor_with("a\nhéllo\nz\n", 5);
+    // Line 2 "héllo" starts at char 2; point after "é" is char 4.
+    let mut ed = editor_with("a\nhéllo\nz\n", 4);
     ed.handle_key(KeyStroke::ctrl(','));
 
     assert_eq!(ed.active_buffer().text.to_string(), "a\nhéllo\nhéllo\nz\n");
     let pt = ed.active_buffer().point;
-    let before = ed.active_buffer().text.slice_to_string(0, pt);
+    let before = ed.active_buffer().text.slice(0, pt);
     let last_line = before.rsplit('\n').next().unwrap();
     assert_eq!(last_line, "hé");
 }

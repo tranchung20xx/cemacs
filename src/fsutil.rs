@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,6 +75,16 @@ pub fn unique_temp_path(dir: &Path, tag: &str) -> PathBuf {
 /// the temp is renamed over the target. Symlinks are followed so the link
 /// itself is preserved. On failure the temp file is removed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, |out| out.write_all(bytes))
+}
+
+/// Atomically replace (or create) `path` using a streaming writer callback.
+/// Same temp-file, permissions, sync, rename, and symlink semantics as
+/// [`atomic_write`], without requiring the full payload in memory.
+pub fn atomic_write_with<F>(path: &Path, write: F) -> io::Result<()>
+where
+    F: FnOnce(&mut dyn Write) -> io::Result<()>,
+{
     let target = resolve_write_target(path)?;
     let parent = target
         .parent()
@@ -110,7 +120,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if let Some(perms) = existing_perms {
             file.set_permissions(perms)?;
         }
-        file.write_all(bytes)?;
+        {
+            let mut writer = BufWriter::new(&mut file);
+            write(&mut writer)?;
+            writer.flush()?;
+        }
         file.sync_all()
     })();
     drop(file);

@@ -3,11 +3,10 @@ use std::collections::HashSet;
 use crate::buffer::{Buffer, BufferId};
 use crate::editor::Editor;
 use crate::keymap::{CommandId, Key, KeyStroke};
-use crate::minibuffer::{CompletionCandidate, complete_path_fido};
-use crate::modes::ModeId;
+use crate::minibuffer::{CompletionCandidate, complete_path_fido, rotated_index};
 
-const MAX_SCAN_BYTES: usize = 2_000_000;
-const AUTO_SCAN_BYTES: usize = 64 * 1024;
+const MAX_SCAN_CHARS: usize = 2_000_000;
+const AUTO_SCAN_CHARS: usize = 64 * 1024;
 const MAX_CANDIDATES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,19 +32,11 @@ impl CompletionPopup {
     }
 
     pub fn select_next(&mut self) {
-        if !self.candidates.is_empty() {
-            self.selected_idx = (self.selected_idx + 1) % self.candidates.len();
-        }
+        self.selected_idx = rotated_index(self.selected_idx, self.candidates.len(), true);
     }
 
     pub fn select_prev(&mut self) {
-        if !self.candidates.is_empty() {
-            if self.selected_idx == 0 {
-                self.selected_idx = self.candidates.len() - 1;
-            } else {
-                self.selected_idx -= 1;
-            }
-        }
+        self.selected_idx = rotated_index(self.selected_idx, self.candidates.len(), false);
     }
 }
 
@@ -84,44 +75,42 @@ fn is_path_like(token: &str) -> bool {
 
 /// Find the completion context immediately before `point`.
 pub fn context_at(buf: &mut Buffer, point: usize) -> Option<CompletionContext> {
-    let len = buf.text.len();
+    let len = buf.text.len_chars();
     let point = point.min(len);
-    let line = buf.text.byte_to_line(point);
+    let line = buf.text.pos_to_line(point);
     let (line_start, _) = buf.text.line_range(line);
-    let before = buf.text.slice_to_string(line_start, point);
-
-    let mut path_start = before.len();
-    for (idx, ch) in before.char_indices().rev() {
-        if is_path_token_char(ch) {
-            path_start = idx;
-        } else {
-            break;
+    let before = buf.text.slice(line_start, point);
+    let before_len = before.chars().count();
+    let path_len = before
+        .chars()
+        .rev()
+        .take_while(|&ch| is_path_token_char(ch))
+        .count();
+    let path_start = before_len - path_len;
+    if path_len > 0 {
+        let path_token: String = before.chars().skip(path_start).collect();
+        if is_path_like(&path_token) {
+            return Some(CompletionContext {
+                start: line_start + path_start,
+                prefix: path_token,
+                path_like: true,
+            });
         }
     }
-    let path_token = &before[path_start..];
-    if !path_token.is_empty() && is_path_like(path_token) {
-        return Some(CompletionContext {
-            start: line_start + path_start,
-            prefix: path_token.to_string(),
-            path_like: true,
-        });
-    }
 
-    let mut word_start = before.len();
-    for (idx, ch) in before.char_indices().rev() {
-        if is_word_char(ch) {
-            word_start = idx;
-        } else {
-            break;
-        }
-    }
-    let prefix = &before[word_start..];
-    if prefix.is_empty() {
+    let word_len = before
+        .chars()
+        .rev()
+        .take_while(|&ch| is_word_char(ch))
+        .count();
+    if word_len == 0 {
         return None;
     }
+    let word_start = before_len - word_len;
+    let prefix: String = before.chars().skip(word_start).collect();
     Some(CompletionContext {
         start: line_start + word_start,
-        prefix: prefix.to_string(),
+        prefix,
         path_like: false,
     })
 }
@@ -142,17 +131,6 @@ fn ordered_buffer_ids(ed: &Editor) -> Vec<BufferId> {
     ids
 }
 
-fn truncate_to_char_boundary(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn collect_dabbrev(
     ed: &Editor,
     prefix: &str,
@@ -171,34 +149,27 @@ fn collect_dabbrev(
             continue;
         };
         let remaining = if manual {
-            MAX_SCAN_BYTES.saturating_sub(scanned)
+            MAX_SCAN_CHARS.saturating_sub(scanned)
         } else {
-            AUTO_SCAN_BYTES
+            AUTO_SCAN_CHARS
         };
         if remaining == 0 || out.len() >= MAX_CANDIDATES {
             break;
         }
         let is_active = id == active_id;
         let (slice, base_offset): (String, usize) = if manual {
-            let text = buf.text.as_cow();
-            let slice = truncate_to_char_boundary(&text, remaining);
-            (slice.to_string(), 0)
+            let len = buf.text.len_chars();
+            let end = remaining.min(len);
+            (buf.text.slice(0, end), 0)
         } else {
             // Automatic completion only needs a bounded window around point
             // in the current buffer, not a full-buffer copy.
-            let len = buf.text.len();
+            let len = buf.text.len_chars();
             let center = active_point.min(len);
-            let mut start = center.saturating_sub(remaining / 2);
-            while start < len && !buf.text.is_char_boundary(start) {
-                start += 1;
-            }
-            let mut end = (center.saturating_add(remaining / 2)).min(len);
-            while end > start && !buf.text.is_char_boundary(end) {
-                end -= 1;
-            }
-            (buf.text.slice_to_string(start, end), start)
+            let start = center.saturating_sub(remaining / 2);
+            let end = (center.saturating_add(remaining / 2)).min(len);
+            (buf.text.slice(start, end), start)
         };
-        scanned += slice.len();
         let active_rel = active_point.saturating_sub(base_offset);
         let mut word_start: Option<usize> = None;
         let mut consider = |word: &str, start: usize, end: usize| -> bool {
@@ -208,8 +179,15 @@ fn collect_dabbrev(
             if is_active && start <= active_rel && active_rel <= end {
                 return false;
             }
-            let lower = word.to_lowercase();
-            if lower == prefix_lower || !lower.starts_with(&prefix_lower) {
+            let matches = if prefix_lower.is_ascii() && word.is_ascii() {
+                word.len() > prefix_lower.len()
+                    && word.as_bytes()[..prefix_lower.len()]
+                        .eq_ignore_ascii_case(prefix_lower.as_bytes())
+            } else {
+                let lower = word.to_lowercase();
+                lower != prefix_lower && lower.starts_with(&prefix_lower)
+            };
+            if !matches {
                 return false;
             }
             if seen.insert(word.to_string()) {
@@ -218,22 +196,29 @@ fn collect_dabbrev(
             }
             false
         };
-        for (idx, ch) in slice.char_indices() {
+        let mut word_start_byte: Option<(usize, usize)> = None;
+        let mut char_idx = 0usize;
+        for (byte_idx, ch) in slice.char_indices() {
             if is_word_char(ch) {
                 if word_start.is_none() {
-                    word_start = Some(idx);
+                    word_start = Some(char_idx);
+                    word_start_byte = Some((byte_idx, char_idx));
                 }
-            } else if let Some(start) = word_start.take() {
-                if consider(&slice[start..idx], start, idx) {
+            } else if let Some((wb, wc)) = word_start_byte.take() {
+                let _ = word_start.take();
+                if consider(&slice[wb..byte_idx], wc, char_idx) {
                     break 'buffers;
                 }
             }
+            char_idx += 1;
         }
-        if let Some(start) = word_start
-            && consider(&slice[start..], start, slice.len())
-        {
-            break 'buffers;
+        if let Some((wb, wc)) = word_start_byte {
+            let _ = word_start.take();
+            if consider(&slice[wb..], wc, char_idx) {
+                break 'buffers;
+            }
         }
+        scanned += char_idx;
     }
 }
 
@@ -265,6 +250,16 @@ pub fn candidates_for(ed: &Editor, ctx: &CompletionContext, manual: bool) -> Vec
             }
         }
     }
+    if let Some(tags) = &ed.tags {
+        for name in tags.names_with_prefix(&ctx.prefix, MAX_CANDIDATES) {
+            if seen.insert(name.clone()) {
+                out.push(CompletionCandidate::same(name));
+                if out.len() >= MAX_CANDIDATES {
+                    return out;
+                }
+            }
+        }
+    }
     collect_dabbrev(ed, &ctx.prefix, &mut out, &mut seen, manual);
     out
 }
@@ -278,19 +273,7 @@ pub fn can_complete(ed: &Editor) -> bool {
     if buf.read_only {
         return false;
     }
-    matches!(
-        buf.major_mode,
-        ModeId::Fundamental
-            | ModeId::Text
-            | ModeId::Rust
-            | ModeId::C
-            | ModeId::Go
-            | ModeId::Java
-            | ModeId::Python
-            | ModeId::Markdown
-            | ModeId::Json
-            | ModeId::Toml
-    )
+    buf.major_mode.is_editable_text()
 }
 
 fn auto_threshold_allows(ctx: &CompletionContext) -> bool {
@@ -311,7 +294,7 @@ fn build_popup(
     }
     let (buffer_id, point, ctx, next_char) = {
         let buf = ed.active_buffer_mut();
-        let point = buf.point.min(buf.text.len());
+        let point = buf.point.min(buf.text.len_chars());
         let ctx = context_at(buf, point)?;
         let next_char = buf.text.char_at(point);
         (buf.id, point, ctx, next_char)
@@ -375,7 +358,7 @@ pub fn accept_completion(ed: &mut Editor) {
     };
     let value = candidate.value;
     let buf = ed.active_buffer_mut();
-    let len = buf.text.len();
+    let len = buf.text.len_chars();
     let start = popup.start.min(len);
     let end = popup.end.min(len);
     if start > end {
@@ -387,7 +370,7 @@ pub fn accept_completion(ed: &mut Editor) {
         buf.delete(start, end);
     }
     buf.insert(start, &value, false);
-    buf.point = (start + value.len()).min(buf.text.len());
+    buf.point = (start + value.chars().count()).min(buf.text.len_chars());
     buf.deactivate_mark();
     ed.ensure_active_visible();
     ed.last_command = Some(CommandId::CompletionAtPoint);

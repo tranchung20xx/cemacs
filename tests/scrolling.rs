@@ -21,12 +21,12 @@ fn window_top_line(ed: &mut Editor) -> usize {
         .map(|w| w.top_pin)
         .map(|pin| ed.active_buffer().pin(pin))
         .unwrap_or(0);
-    ed.active_buffer_mut().text.byte_to_line(top)
+    ed.active_buffer_mut().text.pos_to_line(top)
 }
 
 fn point_line(ed: &mut Editor) -> usize {
     let pt = ed.active_buffer().point;
-    ed.active_buffer_mut().text.byte_to_line(pt)
+    ed.active_buffer_mut().text.pos_to_line(pt)
 }
 
 fn ctrl_n(ed: &mut Editor) {

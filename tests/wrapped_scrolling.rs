@@ -101,7 +101,7 @@ fn wrapped_line_longer_than_window_with_following_line_and_page_keys() {
     assert!(frame_contains_cursor(&frame), "cursor out: {:?}", frame.cursor);
     let (line, _) = {
         let b = ed.active_buffer_mut();
-        (b.text.byte_to_line(b.point), 0)
+        (b.text.pos_to_line(b.point), 0)
     };
     assert_eq!(line, 1);
 
@@ -146,27 +146,27 @@ fn layout_rows_and_point_positions() {
     // ASCII wrap: width 5, 12 chars -> 3 rows.
     let rows = layout_line_rows("abcdefghijkl", 5, 4, false);
     assert_eq!(rows.len(), 3);
-    assert_eq!((rows[0].start_byte, rows[0].end_byte), (0, 5));
-    assert_eq!((rows[1].start_byte, rows[1].end_byte), (5, 10));
-    assert_eq!((rows[2].start_byte, rows[2].end_byte), (10, 12));
+    assert_eq!((rows[0].start, rows[0].end), (0, 5));
+    assert_eq!((rows[1].start, rows[1].end), (5, 10));
+    assert_eq!((rows[2].start, rows[2].end), (10, 12));
 
     // Exactly full row and empty line.
     assert_eq!(layout_line_rows("abcde", 5, 4, false).len(), 1);
     let empty = layout_line_rows("", 5, 4, false);
-    assert_eq!(empty, vec![cemacs::layout::RowSpan { start_byte: 0, end_byte: 0 }]);
+    assert_eq!(empty, vec![cemacs::layout::RowSpan { start: 0, end: 0 }]);
 
     // Wide UTF-8 chars: each is 2 columns; width 3 packs one per row.
     let wide = "你好";
     let rows = layout_line_rows(wide, 3, 4, false);
     assert_eq!(rows.len(), 2);
-    assert_eq!((rows[0].start_byte, rows[0].end_byte), (0, 3));
-    assert_eq!((rows[1].start_byte, rows[1].end_byte), (3, wide.len()));
+    assert_eq!((rows[0].start, rows[0].end), (0, 1));
+    assert_eq!((rows[1].start, rows[1].end), (1, wide.chars().count()));
 
     // Tabs expand to the next tab stop.
     let rows = layout_line_rows("abcd\tX", 5, 4, false);
     assert_eq!(rows.len(), 2);
-    assert_eq!((rows[0].start_byte, rows[0].end_byte), (0, 4));
-    assert_eq!((rows[1].start_byte, rows[1].end_byte), (4, 6));
+    assert_eq!((rows[0].start, rows[0].end), (0, 4));
+    assert_eq!((rows[1].start, rows[1].end), (4, 6));
 
     // Control char has width 2.
     assert_eq!(layout_line_rows("\x01ab", 3, 4, false).len(), 2);

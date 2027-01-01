@@ -11,7 +11,6 @@
 - implemented M-C-SPC
 - minimal whitespace-mode that show whitespace and tab, delete-trailing-whitespace when save
 - delete-selection-mode, also can press <Backspace>(DEL in emacs) to delete the marked region like modern text editor
-- multiple-cursor like multiple-cursor.el
 - add a way to save the M-x command history, save to a file in .config dir
 - find a smartly way to intergated with system clipboard
 - C-DEL(backspace) like M-DEL
@@ -50,7 +49,6 @@
 - add more color to compile, n and p in compilation move the cursor to the begin of error instead of jump to it
 - dtrt-indent like feature: detect indentation style (tabs/spaces and width) from buffer contents and use it for indentation
 - magit-like git interface: status buffer with stage/unstage, commit, diff, log, branch operations
-- ctags-like tags support: read/generate tags and jump to definitions
 - find file at point should be find file but can do more
 - remove the trailing endline in M-x compile and other commands
 - move line also compatible with marked region (selected line block moves with point/mark and selection)
@@ -59,7 +57,6 @@
 
 - add a simple TOML config file (~/.config/cemacs/config.toml) for editor settings, key bindings, ordered decode rules, and layout overrides, with keys.conf fallback and reload support
 - add RET-and-indent for programming modes with basic brace/colon indentation
-- add an eframe/egui GUI backend as a thin paint/input layer over the existing Frame renderer, keeping the terminal backend as default and preserving all editor behavior
 - rectangle-mark-mode will be replaced by multiple cursor
 
 - ffap has the ux of file-find like emacs: found target opens Find file prompt prefilled for editing + RET; no target opens Find file prompt; missing path opens new-file buffer
@@ -70,18 +67,34 @@
 - add real emacs M-C-b M-C-f (forward-sexp/backward-sexp)
 - add way to add comment syntax to buffer if not found
 - use rust regex syntax instead of emacs for easy code
-
 - [x] find file always show hiddens file
 - [x] add flex pattern matching to fido (completion-styles '(flex))
 - [x] add java prog mode
-
 - [x] add more color to compilation mode (ANSI colors + semantic compilation faces)
-- async shell command
 - [x] merge compile stdout/stderr in process write order and handle non-UTF-8 output
 - [x] atomic save for buffers/history using a unique same-directory temp file
 - [x] detect external changes for all file buffers with size/inode fingerprints; dired fast metadata check
 - [x] flex matching ASCII fast path and reusable DP scratch buffers
 - [x] reuse renderer frame cells instead of cloning the full screen each frame
-
 - [x] replace libc terminal/process syscalls with rustix and signal-hook
 - [x] use directories crate for runtime config/cache/state/data paths
+- [x] replace gap buffer with a ropey-backed char-indexed TextBuffer (ropey 1.6, LF-only line metrics)
+- [x] replace hand-written language highlighters with syntect (Sublime grammars, embedded TOML syntax, TokenKind scope mapping)
+- [x] remove the egui/eframe GUI backend; keep ropey and syntect and focus on TUI only
+- [x] keymap audit: remove unreachable C-M-i binding and verify all global/mode bindings resolve
+- [x] harden ropey/syntect edge cases and trim dependency tree (precompiled TOML syntax dump, built-in XDG/OS path resolver)
+- [x] complete syntect programming-mode migration (split C/C++ syntect grammars and verify all language modes use Syntect state)
+- [x] optimize large-file syntect highlighting (SQLite amalgamation benchmark: 11.4s -> ~3.7s, RSS 306MB -> ~55MB)
+- [x] benchmark and optimize all editor features on sqlite3.c (search snapshot/ASCII fast path, completion scanner, trailing-whitespace scan)
+- [x] optimize undo/redo cache invalidation on large files (invalidate only from earliest undone/redone edit)
+- [x] ropey-native search, streaming save, and renderer line buffer reuse
+- [x] reduce dead and duplicated code: delete unused helpers, consolidate mode metadata into a ModeSpec table, share search selection and char/byte helpers, unify ASCII/Unicode flex scoring, share layout/line helpers, generate the command registry from one table, and share integration test typing helpers
+- [x] add common language syntax highlighting (YAML, Shell, JavaScript, TypeScript, HTML, XML, CSS, SQL, C#, Ruby, PHP)
+- [x] add shell-command (M-!), async-shell-command (M-&), dired ! / &, C-u M-! output insertion, and streaming async output buffers
+- [x] ctags/TAGS support: generate-tags, visit-tags-table, find-tag (M-.), pop-tag-mark (M-,), tag completion candidates
+- [ ] multiple cursors (removed previous implementation; deferred to do later)
+- [x] join-line command bound to M-^ (active region support)
+
+- support for non utf8 text file (dropped)
+
+- tags create command should be aync and create a message when created

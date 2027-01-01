@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use cemacs::modes::{LexState, ModeId, TokenKind, detect_mode, highlight_line};
+use cemacs::modes::{ModeId, TokenKind, detect_mode};
+use cemacs::syntax::{SyntaxState, highlight_line};
 
 #[test]
 fn java_extension_detection_and_mode_metadata() {
@@ -16,7 +17,7 @@ fn java_extension_detection_and_mode_metadata() {
 #[test]
 fn java_highlighting_keywords_comments_strings_and_chars() {
     let line = "public class Main { // hi";
-    let (spans, _) = highlight_line(ModeId::Java, line, LexState::default());
+    let (spans, _) = highlight_line(ModeId::Java, line, SyntaxState::default_for_mode(ModeId::Java));
     assert!(
         spans
             .iter()
@@ -39,7 +40,7 @@ fn java_highlighting_keywords_comments_strings_and_chars() {
     );
 
     let line = "char c = '\\n'; String s = \"hi\\\"there\";";
-    let (spans, _) = highlight_line(ModeId::Java, line, LexState::default());
+    let (spans, _) = highlight_line(ModeId::Java, line, SyntaxState::default_for_mode(ModeId::Java));
     let strings: Vec<&str> = spans
         .iter()
         .filter(|s| s.kind == TokenKind::String)
@@ -51,8 +52,7 @@ fn java_highlighting_keywords_comments_strings_and_chars() {
 #[test]
 fn java_block_comments_span_lines() {
     let line = "int x; /* start";
-    let (spans, state) = highlight_line(ModeId::Java, line, LexState::default());
-    assert!(state.in_block_comment);
+    let (spans, state) = highlight_line(ModeId::Java, line, SyntaxState::default_for_mode(ModeId::Java));
     assert!(
         spans
             .iter()
@@ -60,8 +60,7 @@ fn java_block_comments_span_lines() {
     );
 
     let next = "still comment */ return x;";
-    let (spans, state) = highlight_line(ModeId::Java, next, state);
-    assert!(!state.in_block_comment);
+    let (spans, _state) = highlight_line(ModeId::Java, next, state);
     assert!(
         spans
             .iter()

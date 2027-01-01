@@ -25,16 +25,14 @@ fn parse_args() -> (Option<usize>, Vec<PathBuf>) {
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-fn main() -> io::Result<()> {
-    let (goto_line, files) = parse_args();
-    let (w, h) = terminal_size();
-    let mut editor = Editor::new(w, h);
+fn build_editor(width: u16, height: u16, goto_line: Option<usize>, files: &[PathBuf]) -> Editor {
+    let mut editor = Editor::new(width, height);
     editor.clipboard = cemacs::clipboard::Clipboard::default();
     if let Some(history_path) = cemacs::minibuffer::history_file_path() {
         editor.load_history_from(&history_path);
     }
 
-    for path in &files {
+    for path in files {
         if let Err(e) = editor.open_file(path) {
             editor.message(e);
         }
@@ -45,6 +43,12 @@ fn main() -> io::Result<()> {
             Some(cemacs::editor::PrefixArg::Numeric(line as i64)),
         );
     }
+    editor
+}
+
+fn run_tui(goto_line: Option<usize>, files: &[PathBuf]) -> io::Result<()> {
+    let (w, h) = terminal_size();
+    let mut editor = build_editor(w, h, goto_line, &files);
 
     let mut terminal = AnsiTerminal::new(stdout());
     terminal.enter()?;
@@ -127,4 +131,9 @@ fn main() -> io::Result<()> {
     terminal.leave()?;
     editor.save_history();
     Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let (goto_line, files) = parse_args();
+    run_tui(goto_line, &files)
 }
