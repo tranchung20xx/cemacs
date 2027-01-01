@@ -1,11 +1,13 @@
+use std::fmt::Write as _;
+
 use unicode_width::UnicodeWidthChar;
 
 use crate::ansi::AnsiSpan;
-use crate::editor::Editor;
-use crate::layout;
 use crate::compile::ErrorKind;
+use crate::editor::Editor;
+use crate::layout::{self, RowSpan};
 use crate::modes::{ModeId, Theme, TokenKind};
-use crate::window::{Divider, Window};
+use crate::window::{Divider, Window, WindowId};
 
 /// Terminal-independent color model. Backends translate this into their own
 /// escape sequences or attributes.
@@ -45,6 +47,32 @@ impl Default for Cell {
             underline: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Style {
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+    pub underline: bool,
+}
+
+impl Style {
+    fn plain(fg: Color, bg: Color) -> Self {
+        Self {
+            fg,
+            bg,
+            bold: false,
+            underline: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Viewport {
+    x: u16,
+    w: u16,
+    hscroll: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -101,13 +129,51 @@ impl ScreenBuf {
         }
     }
 
+    /// Fill a horizontal run with `ch` and `style`, clipping to screen bounds.
+    pub fn fill_row_char(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        ch: char,
+        style: Style,
+    ) {
+        if y >= self.height || width == 0 {
+            return;
+        }
+        let Style {
+            fg,
+            bg,
+            bold,
+            underline,
+        } = style;
+        let cell = Cell {
+            ch,
+            width: 1,
+            fg,
+            bg,
+            bold,
+            reverse: false,
+            underline,
+        };
+        let start = x.min(self.width) as usize;
+        let end = x.saturating_add(width).min(self.width) as usize;
+        let row = y as usize * self.width as usize;
+        for col in start..end {
+            self.cells[row + col] = cell;
+        }
+    }
+
     #[inline]
     pub fn get(&self, x: u16, y: u16) -> &Cell {
         let idx = y as usize * self.width as usize + x as usize;
         &self.cells[idx]
     }
 
-    pub fn put_str(&mut self, x: u16, y: u16, max_w: u16, text: &str, fg: Color, bg: Color, bold: bool) {
+    pub fn put_str(&mut self, x: u16, y: u16, max_w: u16, text: &str, style: Style) {
+        let Style {
+            fg, bg, bold, ..
+        } = style;
         let mut col = 0u16;
         for ch in text.chars() {
             let cw = ch.width().unwrap_or(1) as u16;
@@ -157,14 +223,15 @@ impl ScreenBuf {
         y: u16,
         max_w: u16,
         text: &str,
-        fg: Color,
-        bg: Color,
-        bold: bool,
+        style: Style,
         skip_cols: usize,
     ) {
+        let Style {
+            fg, bg, bold, ..
+        } = style;
         let mut col = 0usize;
         for ch in text.chars() {
-            let cw = ch.width().unwrap_or(1) as usize;
+            let cw = ch.width().unwrap_or(1);
             if cw == 0 {
                 continue;
             }
@@ -227,34 +294,35 @@ pub struct Frame {
 
 fn draw_cell(
     buf: &mut ScreenBuf,
-    content_x: u16,
-    content_w: u16,
-    hscroll: u16,
+    vp: Viewport,
     col: u16,
     y: u16,
     ch: char,
     width: u8,
-    fg: Color,
-    bg: Color,
-    bold: bool,
-    underline: bool,
+    style: Style,
 ) {
-    if content_w == 0 {
+    if vp.w == 0 {
         return;
     }
-    let sx = col as i32 - hscroll as i32;
+    let sx = col as i32 - vp.hscroll as i32;
     if sx < 0 {
         return;
     }
     let sx = sx as u16;
-    if sx >= content_w {
+    if sx >= vp.w {
         return;
     }
-    if width == 2 && sx + 1 >= content_w {
+    if width == 2 && sx + 1 >= vp.w {
         return;
     }
+    let Style {
+        fg,
+        bg,
+        bold,
+        underline,
+    } = style;
     buf.set(
-        content_x + sx,
+        vp.x + sx,
         y,
         Cell {
             ch,
@@ -268,7 +336,7 @@ fn draw_cell(
     );
     if width == 2 {
         buf.set(
-            content_x + sx + 1,
+            vp.x + sx + 1,
             y,
             Cell {
                 ch: ' ',
@@ -355,6 +423,9 @@ pub struct Renderer {
     buf: ScreenBuf,
     pub theme: Theme,
     line_scratch: String,
+    gutter_scratch: String,
+    row_spans: Vec<RowSpan>,
+    win_ids: Vec<WindowId>,
 }
 
 impl Renderer {
@@ -364,6 +435,9 @@ impl Renderer {
             buf: ScreenBuf::new(width, height, theme.fg, theme.bg),
             theme,
             line_scratch: String::new(),
+            gutter_scratch: String::new(),
+            row_spans: Vec::new(),
+            win_ids: Vec::new(),
         }
     }
 
@@ -400,9 +474,10 @@ impl Renderer {
         let mut cursor_pos = (0u16, 0u16);
 
         // Render each window leaf.
-        let mut win_ids = Vec::new();
+        let mut win_ids = std::mem::take(&mut self.win_ids);
+        win_ids.clear();
         editor.windows.collect_ids(&mut win_ids);
-        for wid in win_ids {
+        for &wid in &win_ids {
             let Some(win) = editor.windows.find(wid).cloned() else {
                 continue;
             };
@@ -416,6 +491,7 @@ impl Renderer {
                 cursor_pos = pos;
             }
         }
+        self.win_ids = win_ids;
 
         // Render vertical split dividers.
         for div in dividers {
@@ -479,61 +555,40 @@ impl Renderer {
         let show_linums = editor.show_line_numbers;
         let whitespace_mode = editor.whitespace_mode;
         let truncate = editor.truncate_lines;
+        let macro_recording = editor.macro_recording.is_some();
         let theme = self.theme;
 
-        let isearch_matches: Vec<(usize, usize)> = if is_active {
-            editor
-                .isearch
-                .as_ref()
-                .map(|s| s.matches.clone())
-                .unwrap_or_default()
+        let Editor {
+            buffers,
+            isearch,
+            query_replace,
+            compilation,
+            ..
+        } = editor;
+        let isearch = isearch.as_ref();
+        let query_replace = query_replace.as_ref();
+        let compilation = compilation.as_ref();
+
+        let isearch_matches: &[(usize, usize)] = if is_active {
+            isearch.map(|s| s.matches.as_slice()).unwrap_or(&[])
         } else {
-            Vec::new()
+            &[]
         };
         let isearch_cur: Option<(usize, usize)> = if is_active {
-            editor.isearch.as_ref().and_then(|s| s.current_match())
+            isearch.and_then(|s| s.current_match())
         } else {
             None
         };
         let qr_cur: Option<(usize, usize)> = if is_active {
-            editor.query_replace.as_ref().and_then(|q| q.current)
+            query_replace.and_then(|q| q.current)
         } else {
             None
         };
-        let compile_errors: Vec<(usize, CompileLineStyle)> = editor
-            .compilation
-            .as_ref()
-            .map(|c| {
-                c.errors
-                    .iter()
-                    .map(|e| {
-                        (
-                            e.buf_line,
-                            CompileLineStyle {
-                                kind: e.kind,
-                                span: e.span,
-                                path_span: e.path_span,
-                                line_span: e.line_span,
-                                col_span: e.col_span,
-                            },
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let ansi_lines: Vec<(usize, Vec<AnsiSpan>)> = editor
-            .compilation
-            .as_ref()
-            .map(|c| {
-                c.ansi_lines
-                    .iter()
-                    .map(|(&line, spans)| (line, spans.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
 
-        let buf = editor.buffers.iter_mut().find(|b| b.id == win.buffer_id)?;
+        let buf = buffers.iter_mut().find(|b| b.id == win.buffer_id)?;
         let mut line_scratch = std::mem::take(&mut self.line_scratch);
+        let mut gutter_scratch = std::mem::take(&mut self.gutter_scratch);
+        let mut row_spans = std::mem::take(&mut self.row_spans);
         let total_lines = buf.text.line_count();
         let top = buf.pin(win.top_pin).min(buf.text.len_chars());
         let top_line = buf.text.pos_to_line(top);
@@ -568,6 +623,11 @@ impl Renderer {
         } else {
             0
         };
+        let viewport = Viewport {
+            x: content_x,
+            w: content_w,
+            hscroll: hs,
+        };
 
         let mut cursor_pos = (content_x, rect.y);
         let mut cursor_set = false;
@@ -583,33 +643,41 @@ impl Renderer {
             let line_str = line_scratch.as_str();
             let spans = buf.syntax_spans_at(line_idx);
             let compile_style = if mode == ModeId::Compilation {
-                compile_errors
-                    .iter()
-                    .find(|(buf_line, _)| *buf_line == line_idx)
-                    .map(|(_, style)| *style)
+                compilation.and_then(|c| {
+                    let i = c.errors.partition_point(|e| e.buf_line < line_idx);
+                    c.errors
+                        .get(i)
+                        .filter(|e| e.buf_line == line_idx)
+                        .map(|e| CompileLineStyle {
+                            kind: e.kind,
+                            span: e.span,
+                            path_span: e.path_span,
+                            line_span: e.line_span,
+                            col_span: e.col_span,
+                        })
+                })
             } else {
                 None
             };
             let ansi_spans: &[AnsiSpan] = if mode == ModeId::Compilation {
-                ansi_lines
-                    .iter()
-                    .find(|(line, _)| *line == line_idx)
-                    .map(|(_, spans)| spans.as_slice())
+                compilation
+                    .and_then(|c| c.ansi_lines.get(&line_idx))
+                    .map(Vec::as_slice)
                     .unwrap_or(&[])
             } else {
                 &[]
             };
             // Precompute compilation-mode line-level accents (headers,
             // started command, finished/abnormal status, leading severity).
-            let line_char_len = line_str.chars().count();
-            let line_lead = line_char_len - line_str.trim_start().chars().count();
-            let line_trimmed = line_str.trim_start();
             let mut line_whole_style: Option<(Color, bool)> = None;
             let mut start_prefix_end = 0usize;
             let mut start_cmd_start = 0usize;
             let mut leading_severity: Option<(usize, usize, ErrorKind)> = None;
             let mut severity_span: Option<(usize, usize)> = None;
             if mode == ModeId::Compilation {
+                let line_char_len = line_str.chars().count();
+                let line_lead = line_char_len - line_str.trim_start().chars().count();
+                let line_trimmed = line_str.trim_start();
                 if line_trimmed.starts_with("-*- mode:") {
                     line_whole_style = Some((theme.comment_fg, false));
                 } else if line_trimmed.starts_with("Compilation started:")
@@ -622,11 +690,8 @@ impl Renderer {
                     };
                     let prefix_len = prefix.chars().count();
                     start_prefix_end = line_lead + prefix_len;
-                    let rest: String = line_trimmed.chars().skip(prefix_len).collect();
-                    let cmd_off = rest
-                        .chars()
-                        .position(|c| !c.is_whitespace())
-                        .unwrap_or(rest.chars().count());
+                    let rest = line_trimmed.strip_prefix(prefix).unwrap_or("");
+                    let cmd_off = rest.chars().take_while(|c| c.is_whitespace()).count();
                     start_cmd_start = start_prefix_end + cmd_off;
                 } else if line_trimmed.starts_with("Grep finished with no matches")
                     || line_trimmed.starts_with("Compilation killed")
@@ -658,13 +723,19 @@ impl Renderer {
                         ErrorKind::Note => "note",
                     };
                     let from = info.span.1.min(line_char_len);
-                    severity_span = find_severity_span(&line_str, from, needle);
+                    severity_span = find_severity_span(line_str, from, needle);
                 }
             }
-            let rows = layout::layout_line_rows(&line_str, content_w, tab_width, truncate);
+            layout::layout_line_rows_into(
+                line_str,
+                content_w,
+                tab_width,
+                truncate,
+                &mut row_spans,
+            );
             let start_row_idx = if line_idx == top_line {
-                let off = top.saturating_sub(l_start).min(line_char_len);
-                layout::row_index_for_pos(&rows, off)
+                let off = top.saturating_sub(l_start);
+                layout::row_index_for_pos(&row_spans, off)
             } else {
                 0
             };
@@ -677,7 +748,7 @@ impl Renderer {
                 && content_w > 0
             {
                 let (prow, pcol) = layout::point_visual_position(
-                    &line_str,
+                    line_str,
                     point - l_start,
                     content_w,
                     tab_width,
@@ -687,7 +758,7 @@ impl Renderer {
                     let screen_row = line_base_row + (prow - start_row_idx);
                     if screen_row < text_h {
                         let display_col = if truncate {
-                            pcol.saturating_sub(hs) as u16
+                            pcol.saturating_sub(hs)
                         } else {
                             pcol
                         };
@@ -698,7 +769,12 @@ impl Renderer {
                 }
             }
 
-            for row_idx in start_row_idx..rows.len() {
+            let mut match_cursor = if is_active {
+                isearch_matches.partition_point(|&(_, e)| e <= l_start)
+            } else {
+                0
+            };
+            for row_idx in start_row_idx..row_spans.len() {
                 if row >= text_h {
                     break;
                 }
@@ -707,30 +783,43 @@ impl Renderer {
                     if row_idx == 0 {
                         let distance = line_idx.abs_diff(pt_line);
                         let label = if distance == 0 { line_idx + 1 } else { distance };
-                        let num = format!("{:>width$} ", label, width = gutter_w as usize - 1);
+                        gutter_scratch.clear();
+                        let _ = write!(
+                            gutter_scratch,
+                            "{label:>width$} ",
+                            width = gutter_w as usize - 1
+                        );
                         self.buf.put_str(
-                            rect.x, screen_y, gutter_w, &num, theme.linenum_fg, theme.bg, false,
+                            rect.x,
+                            screen_y,
+                            gutter_w,
+                            &gutter_scratch,
+                            Style::plain(theme.linenum_fg, theme.bg),
                         );
                     } else {
-                        let blank = " ".repeat(gutter_w as usize);
-                        self.buf.put_str(
-                            rect.x, screen_y, gutter_w, &blank, theme.linenum_fg, theme.bg, false,
+                        self.buf.fill_row_char(
+                            rect.x,
+                            screen_y,
+                            gutter_w,
+                            ' ',
+                            Style::plain(theme.linenum_fg, theme.bg),
                         );
                     }
                 }
 
                 if content_w > 0 {
-                    let span = rows[row_idx];
-                    let row_text: String = line_str
+                    let span = row_spans[row_idx];
+                    let mut col: u16 = 0;
+                    let mut span_idx = spans.partition_point(|s| s.end <= span.start);
+                    let mut ansi_idx = ansi_spans.partition_point(|s| s.end <= span.start);
+                    let span_len = span.end.saturating_sub(span.start);
+                    for (offset, ch) in line_str
                         .chars()
                         .skip(span.start)
-                        .take(span.end.saturating_sub(span.start))
-                        .collect();
-                    let mut col: u16 = 0;
-                    let mut span_idx = 0usize;
-                    let mut ansi_idx = 0usize;
-                    let mut char_in_line = span.start;
-                    for ch in row_text.chars() {
+                        .take(span_len)
+                        .enumerate()
+                    {
+                        let char_in_line = span.start + offset;
                         let abs_byte = l_start + char_in_line;
                         while span_idx < spans.len() && spans[span_idx].end <= char_in_line {
                             span_idx += 1;
@@ -831,12 +920,16 @@ impl Renderer {
                         {
                             bg = theme.region_bg;
                         }
-                        // Matches are sorted and non-overlapping: find the
-                        // last match starting at or before this byte instead
-                        // of scanning the whole match list per character.
-                        let match_idx =
-                            isearch_matches.partition_point(|&(s, _)| s <= abs_byte);
-                        if match_idx > 0 && isearch_matches[match_idx - 1].1 > abs_byte {
+                        // Matches are sorted and non-overlapping, so a
+                        // forward cursor avoids a binary search per character.
+                        while match_cursor < isearch_matches.len()
+                            && isearch_matches[match_cursor].1 <= abs_byte
+                        {
+                            match_cursor += 1;
+                        }
+                        if match_cursor < isearch_matches.len()
+                            && isearch_matches[match_cursor].0 <= abs_byte
+                        {
                             fg = theme.isearch_fg;
                             bg = theme.isearch_bg;
                             bold = false;
@@ -855,7 +948,7 @@ impl Renderer {
                             let sw = (next_stop - col as usize).max(1) as u16;
                             (' ', sw, None)
                         } else if ch == ' ' && whitespace_mode {
-                            ('·', 1, None)
+                            ('⋅', 1, None)
                         } else if (ch as u32) < 0x20 {
                             let caret = char::from_u32((ch as u32) + 0x40).unwrap_or('?');
                             ('^', 2, Some(caret))
@@ -869,66 +962,65 @@ impl Renderer {
                             for dx in 0..disp_w {
                                 draw_cell(
                                     &mut self.buf,
-                                    content_x,
-                                    content_w,
-                                    hs,
+                                    viewport,
                                     col + dx,
                                     screen_y,
                                     if whitespace_mode && dx == 0 { '»' } else { ' ' },
                                     1,
-                                    fg,
-                                    bg,
-                                    false,
-                                    underline,
+                                    Style {
+                                        fg,
+                                        bg,
+                                        bold: false,
+                                        underline,
+                                    },
                                 );
                             }
                         } else if let Some(caret) = alt_str {
                             draw_cell(
                                 &mut self.buf,
-                                content_x,
-                                content_w,
-                                hs,
+                                viewport,
                                 col,
                                 screen_y,
                                 '^',
                                 1,
-                                theme.preproc_fg,
-                                bg,
-                                false,
-                                underline,
+                                Style {
+                                    fg: theme.preproc_fg,
+                                    bg,
+                                    bold: false,
+                                    underline,
+                                },
                             );
                             draw_cell(
                                 &mut self.buf,
-                                content_x,
-                                content_w,
-                                hs,
+                                viewport,
                                 col + 1,
                                 screen_y,
                                 caret,
                                 1,
-                                theme.preproc_fg,
-                                bg,
-                                false,
-                                underline,
+                                Style {
+                                    fg: theme.preproc_fg,
+                                    bg,
+                                    bold: false,
+                                    underline,
+                                },
                             );
                         } else if disp_w > 0 {
                             draw_cell(
                                 &mut self.buf,
-                                content_x,
-                                content_w,
-                                hs,
+                                viewport,
                                 col,
                                 screen_y,
                                 disp_ch,
                                 disp_w as u8,
-                                fg,
-                                bg,
-                                bold,
-                                underline,
+                                Style {
+                                    fg,
+                                    bg,
+                                    bold,
+                                    underline,
+                                },
                             );
                         }
                         col = col.saturating_add(disp_w);
-                        char_in_line += 1;
                     }
 
                     // Emacs-like full-line region highlight: when the newline
@@ -936,21 +1028,13 @@ impl Renderer {
                     // background to the right edge of the window.
                     if newline_in_region {
                         let start_col = col.saturating_sub(hs).min(content_w);
-                        for sx in start_col..content_w {
-                            self.buf.set(
-                                content_x + sx,
-                                screen_y,
-                                Cell {
-                                    ch: ' ',
-                                    width: 1,
-                                    fg: theme.fg,
-                                    bg: theme.region_bg,
-                                    bold: false,
-                                    reverse: false,
-                                    underline: false,
-                                },
-                            );
-                        }
+                        self.buf.fill_row_char(
+                            content_x + start_col,
+                            screen_y,
+                            content_w - start_col,
+                            ' ',
+                            Style::plain(theme.fg, theme.region_bg),
+                        );
                     }
 
                     // Continuation / truncation markers on the last column.
@@ -965,7 +1049,7 @@ impl Renderer {
                                 theme.bg,
                             );
                         }
-                    } else if row_idx + 1 < rows.len() {
+                    } else if row_idx + 1 < row_spans.len() {
                         write_marker(
                             &mut self.buf,
                             content_x + content_w - 1,
@@ -1001,32 +1085,50 @@ impl Renderer {
             (false, true) => "**",
             (false, false) => "--",
         };
-        let pct = if total_lines <= text_h {
-            "All".to_string()
-        } else if top_line == 0 {
-            "Top".to_string()
-        } else if top_line + text_h >= total_lines {
-            "Bot".to_string()
-        } else {
-            format!("{}%", (top_line * 100) / total_lines.max(1))
-        };
-        let def_marker = if is_active && editor.macro_recording.is_some() {
+        let def_marker = if is_active && macro_recording {
             " Def"
         } else {
             ""
         };
-        let modeline = format!(
-            "-U:{status}- {}   {pct} ({}, {})  ({}{def_marker})",
-            buf.name,
+        gutter_scratch.clear();
+        let _ = write!(gutter_scratch, "-U:{status}- {}   ", buf.name);
+        if total_lines <= text_h {
+            gutter_scratch.push_str("All");
+        } else if top_line == 0 {
+            gutter_scratch.push_str("Top");
+        } else if top_line + text_h >= total_lines {
+            gutter_scratch.push_str("Bot");
+        } else {
+            let _ = write!(gutter_scratch, "{}%", (top_line * 100) / total_lines.max(1));
+        }
+        let _ = write!(
+            gutter_scratch,
+            " ({}, {})  ({}{def_marker})",
             pt_line + 1,
             pt_col + 1,
             mode.name(),
         );
-        let fill = " ".repeat(rect.width as usize);
-        self.buf.put_str(rect.x, ml_y, rect.width, &fill, ml_fg, ml_bg, false);
-        self.buf.put_str(rect.x, ml_y, rect.width, &modeline, ml_fg, ml_bg, is_active);
+        self.buf.fill_row_char(
+            rect.x,
+            ml_y,
+            rect.width,
+            ' ',
+            Style::plain(ml_fg, ml_bg),
+        );
+        self.buf.put_str(
+            rect.x,
+            ml_y,
+            rect.width,
+            &gutter_scratch,
+            Style {
+                bold: is_active,
+                ..Style::plain(ml_fg, ml_bg)
+            },
+        );
 
         self.line_scratch = line_scratch;
+        self.gutter_scratch = gutter_scratch;
+        self.row_spans = row_spans;
         Some(cursor_pos)
     }
 
@@ -1103,7 +1205,7 @@ impl Renderer {
         let y = if below + box_h as u16 <= area_h {
             below
         } else if cursor_y >= box_h as u16 {
-            cursor_y - box_h as u16
+            cursor_y.saturating_sub(box_h as u16)
         } else {
             0
         };
@@ -1126,15 +1228,20 @@ impl Renderer {
                 y + row,
                 box_w,
                 &" ".repeat(box_w as usize),
-                fg,
-                bg,
-                false,
+                Style::plain(fg, bg),
             );
         }
         let top = "_".repeat(box_w as usize);
         let bottom = "‾".repeat(box_w as usize);
-        self.buf.put_str(x, y, box_w, &top, border_fg, bg, false);
-        self.buf.put_str(x, y + box_h as u16 - 1, box_w, &bottom, border_fg, bg, false);
+        self.buf
+            .put_str(x, y, box_w, &top, Style::plain(border_fg, bg));
+        self.buf.put_str(
+            x,
+            y + box_h as u16 - 1,
+            box_w,
+            &bottom,
+            Style::plain(border_fg, bg),
+        );
 
         for row in 0..visible_rows {
             let row_y = y + 1 + row as u16;
@@ -1149,13 +1256,13 @@ impl Renderer {
                 row_y,
                 box_w,
                 &" ".repeat(box_w as usize),
-                fg,
-                row_bg,
-                false,
+                Style::plain(fg, row_bg),
             );
-            self.buf.put_str(x, row_y, 1, "|", border_fg, bg, false);
+            self.buf
+                .put_str(x, row_y, 1, "|", Style::plain(border_fg, bg));
             if box_w >= 2 {
-                self.buf.put_str(x + box_w - 1, row_y, 1, "|", border_fg, bg, false);
+                self.buf
+                    .put_str(x + box_w - 1, row_y, 1, "|", Style::plain(border_fg, bg));
             }
             let shown = Self::fit_popup_text(&cand.display, inner_w);
             self.buf.put_str(
@@ -1163,9 +1270,10 @@ impl Renderer {
                 row_y,
                 inner_w as u16,
                 &shown,
-                fg,
-                row_bg,
-                selected,
+                Style {
+                    bold: selected,
+                    ..Style::plain(fg, row_bg)
+                },
             );
         }
     }
@@ -1203,9 +1311,7 @@ impl Renderer {
                 y,
                 w,
                 &full,
-                theme.fg,
-                theme.bg,
-                false,
+                Style::plain(theme.fg, theme.bg),
                 view_off,
             );
 
@@ -1213,7 +1319,7 @@ impl Renderer {
             let mut x = (prompt_w + input_total_w)
                 .saturating_sub(view_off)
                 .min(w as usize) as u16;
-            if x.saturating_add(4) < w {
+            if mini.mode.shows_inline_completions() && x.saturating_add(4) < w {
                 if mini.candidates.is_empty() {
                     if !input_str.is_empty() && !mini.mode.is_history_only() {
                         self.buf.put_str(
@@ -1221,9 +1327,7 @@ impl Renderer {
                             y,
                             w.saturating_sub(x),
                             " [No match]",
-                            theme.error_fg,
-                            theme.bg,
-                            false,
+                            Style::plain(theme.error_fg, theme.bg),
                         );
                     }
                 } else if mini.candidates.len() == 1 {
@@ -1240,12 +1344,19 @@ impl Renderer {
                         y,
                         w.saturating_sub(x),
                         &s,
-                        fg,
-                        theme.bg,
-                        true,
+                        Style {
+                            bold: true,
+                            ..Style::plain(fg, theme.bg)
+                        },
                     );
                 } else {
-                    self.buf.put_str(x, y, w - x, " {", theme.comment_fg, theme.bg, false);
+                    self.buf.put_str(
+                        x,
+                        y,
+                        w - x,
+                        " {",
+                        Style::plain(theme.comment_fg, theme.bg),
+                    );
                     x += 2;
                     let total = mini.candidates.len();
                     let max_x = w.saturating_sub(1);
@@ -1263,9 +1374,7 @@ impl Renderer {
                                     y,
                                     max_x.saturating_sub(x),
                                     "…",
-                                    theme.comment_fg,
-                                    theme.bg,
-                                    false,
+                                    Style::plain(theme.comment_fg, theme.bg),
                                 );
                                 x = (x + 1).min(max_x);
                                 break;
@@ -1275,9 +1384,7 @@ impl Renderer {
                                 y,
                                 max_x.saturating_sub(x),
                                 " | ",
-                                theme.comment_fg,
-                                theme.bg,
-                                false,
+                                Style::plain(theme.comment_fg, theme.bg),
                             );
                             x += 3;
                         }
@@ -1290,11 +1397,26 @@ impl Renderer {
                         } else {
                             theme.comment_fg
                         };
-                        self.buf.put_str(x, y, avail, name, fg, theme.bg, is_first);
+                        self.buf.put_str(
+                            x,
+                            y,
+                            avail,
+                            name,
+                            Style {
+                                bold: is_first,
+                                ..Style::plain(fg, theme.bg)
+                            },
+                        );
                         x = (x + name_w).min(max_x);
                     }
                     if x < w {
-                        self.buf.put_str(x, y, w - x, "}", theme.comment_fg, theme.bg, false);
+                        self.buf.put_str(
+                            x,
+                            y,
+                            w - x,
+                            "}",
+                            Style::plain(theme.comment_fg, theme.bg),
+                        );
                     }
                 }
             }
@@ -1308,7 +1430,8 @@ impl Renderer {
         if let Some(is) = &editor.isearch {
             let prompt = is.prompt();
             let fg = if is.failing { theme.error_fg } else { theme.fg };
-            self.buf.put_str(0, y, w, &prompt, fg, theme.bg, false);
+            self.buf
+                .put_str(0, y, w, &prompt, Style::plain(fg, theme.bg));
             let cx = prompt
                 .chars()
                 .map(|c| c.width().unwrap_or(1))
@@ -1320,13 +1443,13 @@ impl Renderer {
         if let Some(qr) = &editor.query_replace {
             let prompt = qr.prompt();
             self.buf
-                .put_str(0, y, w, &prompt, theme.fg, theme.bg, false);
+                .put_str(0, y, w, &prompt, Style::plain(theme.fg, theme.bg));
             return None;
         }
 
         if let Some(msg) = &editor.echo_msg {
             self.buf
-                .put_str(0, y, w, msg, theme.fg, theme.bg, false);
+                .put_str(0, y, w, msg, Style::plain(theme.fg, theme.bg));
         }
         None
     }

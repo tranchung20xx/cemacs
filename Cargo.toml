@@ -12,6 +12,7 @@ ropey = { version = "1.6.1", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-onig"] }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rustix = { version = "1.1", features = ["event", "termios", "process", "stdio"] }
 signal-hook = { version = "0.4", default-features = false }
 

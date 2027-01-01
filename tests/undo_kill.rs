@@ -204,3 +204,29 @@ fn duplicate_consecutive_marks_are_not_pushed_to_mark_ring() {
     buf.set_mark(4);
     assert_eq!(buf.mark_ring, vec![2]);
 }
+
+#[test]
+fn coalescing_cap_finalizes_group_and_starts_a_new_one() {
+    let mut buf = Buffer::new(BufferId(1), "test");
+    for _ in 0..25 {
+        buf.insert_at_point("a", true);
+    }
+    assert_eq!(buf.text.to_string(), "a".repeat(25));
+    assert!(buf.undo());
+    assert_eq!(buf.text.to_string(), "a".repeat(20));
+    assert!(buf.undo());
+    assert_eq!(buf.text.to_string(), "");
+}
+
+#[test]
+fn whitespace_finalizes_the_coalesced_group() {
+    let mut buf = Buffer::new(BufferId(1), "test");
+    for ch in "ab cd".chars() {
+        buf.insert_at_point(&ch.to_string(), true);
+    }
+    assert_eq!(buf.text.to_string(), "ab cd");
+    assert!(buf.undo());
+    assert_eq!(buf.text.to_string(), "ab ");
+    assert!(buf.undo());
+    assert_eq!(buf.text.to_string(), "");
+}

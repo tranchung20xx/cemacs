@@ -33,7 +33,7 @@ fn whitespace_mode_renders_dots_and_arrows() {
     let mut renderer = Renderer::new(30, 6);
     let frame = renderer.render(&mut ed);
     assert_eq!(frame.cells[0].ch, 'a');
-    assert_eq!(frame.cells[1].ch, '·');
+    assert_eq!(frame.cells[1].ch, '⋅');
     assert_eq!(frame.cells[2].ch, 'b');
     assert_eq!(frame.cells[3].ch, '»');
     assert_eq!(frame.cells[4].ch, 'c');

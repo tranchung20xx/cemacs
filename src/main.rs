@@ -48,7 +48,7 @@ fn build_editor(width: u16, height: u16, goto_line: Option<usize>, files: &[Path
 
 fn run_tui(goto_line: Option<usize>, files: &[PathBuf]) -> io::Result<()> {
     let (w, h) = terminal_size();
-    let mut editor = build_editor(w, h, goto_line, &files);
+    let mut editor = build_editor(w, h, goto_line, files);
 
     let mut terminal = AnsiTerminal::new(stdout());
     terminal.enter()?;

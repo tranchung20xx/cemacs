@@ -191,7 +191,7 @@ impl Window {
             Self::point_visual_info(buf, point, view);
         let rows_before = match mode % 3 {
             0 => h / 2,
-            m if m == 1 => 0,
+            1 => 0,
             _ => h.saturating_sub(1),
         };
         let new_top = Self::visual_row_byte_above(

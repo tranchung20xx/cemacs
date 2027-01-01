@@ -180,3 +180,89 @@ fn streaming_save_crlf_chunks_roundtrip() {
     assert_eq!(reopened.eol, cemacs::buffer::Eol::CrLf);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn buffer_delete_clamps_out_of_range_indices() {
+    use cemacs::buffer::{Buffer, BufferId};
+    let mut buf = Buffer::new(BufferId(1), "t");
+    buf.set_content("abc");
+    assert_eq!(buf.delete(5, 10), "");
+    assert_eq!(buf.text.to_string(), "abc");
+    assert!(!buf.modified);
+    assert_eq!(buf.delete(2, 999), "c");
+    assert_eq!(buf.text.to_string(), "ab");
+    assert_eq!(buf.delete(4, 2), "");
+    assert_eq!(buf.text.to_string(), "ab");
+    assert_eq!(buf.point, 0);
+}
+
+#[test]
+fn buffer_from_file_rejects_non_utf8_with_clear_error() {
+    use cemacs::buffer::{Buffer, BufferId};
+    let path = std::env::temp_dir().join(format!(
+        "cemacs_invalid_utf8_{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+    let err = Buffer::from_file(BufferId(1), "bad.txt", &path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let msg = err.to_string();
+    assert!(msg.contains("not valid UTF-8"), "unexpected error: {msg}");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn buffer_from_file_preserves_crlf_and_lone_cr() {
+    use cemacs::buffer::{Buffer, BufferId};
+    let path = std::env::temp_dir().join(format!(
+        "cemacs_crlf_lone_cr_{}.txt",
+        std::process::id()
+    ));
+    let raw = b"a\r\nb\r\nc\r";
+    std::fs::write(&path, raw).unwrap();
+    let mut buf = Buffer::from_file(BufferId(1), "crlf.txt", &path).unwrap();
+    assert_eq!(buf.eol, cemacs::buffer::Eol::CrLf);
+    assert_eq!(buf.text.to_string(), "a\nb\nc\r");
+    buf.set_content("a\nb\nc\r");
+    buf.save_to(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn buffer_save_to_preserves_manual_major_mode() {
+    use cemacs::buffer::{Buffer, BufferId};
+    use cemacs::modes::ModeId;
+    let dir = std::env::temp_dir().join(format!("cemacs_mode_save_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "hello\n").unwrap();
+    let mut buf = Buffer::from_file(BufferId(1), "notes.txt", &path).unwrap();
+    assert_eq!(buf.major_mode, ModeId::Text);
+    buf.major_mode = ModeId::Rust;
+    buf.insert_at_point("x", false);
+    buf.save_to(&path).unwrap();
+    assert_eq!(buf.major_mode, ModeId::Rust);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn buffer_revert_clamps_mark_ring_to_new_length() {
+    use cemacs::buffer::{Buffer, BufferId};
+    let dir = std::env::temp_dir().join(format!("cemacs_revert_ring_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("marks.txt");
+    std::fs::write(&path, "abcdef").unwrap();
+    let mut buf = Buffer::from_file(BufferId(1), "marks.txt", &path).unwrap();
+    buf.set_mark(1);
+    buf.set_mark(5);
+    assert_eq!(buf.mark_ring, vec![1]);
+    std::fs::write(&path, "xy").unwrap();
+    buf.revert_from_disk().unwrap();
+    assert_eq!(buf.text.to_string(), "xy");
+    assert!(buf.mark.is_none_or(|m| m <= 2));
+    assert!(buf.mark_ring.iter().all(|&m| m <= 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

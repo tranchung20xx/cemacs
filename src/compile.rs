@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use crate::ansi::{AnsiSpan, AnsiStyle};
+use crate::ansi::{AnsiParser, AnsiSpan, AnsiStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -134,6 +134,9 @@ pub struct CompilationState {
     pub ansi_lines: HashMap<usize, Vec<AnsiSpan>>,
     /// Active ANSI style carried across output lines.
     pub ansi_state: AnsiStyle,
+    /// Stateful ANSI parser carrying styles and incomplete escape sequences
+    /// across output lines.
+    pub ansi_parser: AnsiParser,
 }
 
 impl CompilationState {
@@ -149,6 +152,7 @@ impl CompilationState {
             proc: None,
             ansi_lines: HashMap::new(),
             ansi_state: AnsiStyle::default(),
+            ansi_parser: AnsiParser::new(),
         }
     }
 }
@@ -297,13 +301,15 @@ pub fn run_shell_command_sync(command: &str, dir: &Path) -> Result<ShellOutput, 
     })
 }
 
-/// Parse common compiler diagnostic formats:
+/// Parse a compiler diagnostic line.
+///
+/// Supported formats:
 /// - Rustc: `  --> src/main.rs:12:5`
 /// - GCC/Clang/generic: `path/to/file.rs:12:5: error: ...` / `warning:` / `note:`
 /// - Short: `path/to/file.rs:12: ...`
 /// - Python: `  File "script.py", line 17`
-/// Parse a compiler diagnostic line. Returned highlight spans are char
-/// offsets into `line`.
+///
+/// Returned highlight spans are char offsets into `line`.
 pub fn parse_diagnostic_line(
     line: &str,
     buf_line: usize,

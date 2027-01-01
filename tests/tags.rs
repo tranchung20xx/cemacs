@@ -177,3 +177,25 @@ fn generate_tags_uses_external_ctags_when_available() {
     assert_eq!(table.exact("generated_symbol").len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parses_etags_headers_without_size_or_with_commas() {
+    let dir = temp_dir("header_edges");
+    let name = "with,comma.rs";
+    fs::write(dir.join(name), "fn foo() {}\nfn bar() {}\n").unwrap();
+    fs::write(
+        dir.join("TAGS"),
+        "\x0c\nwith,comma.rs\nfn foo() {}\x7ffoo\x011,0\nfn bar() {}\x7fbar\x012,12\n",
+    )
+    .unwrap();
+    let table = TagTable::load(&dir.join("TAGS")).unwrap();
+    assert_eq!(table.len(), 2);
+    assert_eq!(table.exact("foo")[0].file, dir.join(name));
+    assert_eq!(table.exact("bar")[0].resolve_line(), 1);
+
+    let ctags = dir.join("tags");
+    fs::write(&ctags, "bar\twith,comma.rs\t/^fn bar() {}$/;\"\tf\n").unwrap();
+    let table = TagTable::load(&ctags).unwrap();
+    assert_eq!(table.exact("bar")[0].resolve_line(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}

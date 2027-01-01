@@ -168,7 +168,10 @@ impl Theme {
     }
 }
 
-pub const THEMES: &[(&str, fn() -> Theme)] = &[
+pub type ThemeFactory = fn() -> Theme;
+pub type ThemeEntry = (&'static str, ThemeFactory);
+
+pub const THEMES: &[ThemeEntry] = &[
     ("modus-vivendi", Theme::modus_vivendi as fn() -> Theme),
     ("modus-operandi", Theme::modus_operandi as fn() -> Theme),
     ("gruber-darker", Theme::gruber_darker as fn() -> Theme),

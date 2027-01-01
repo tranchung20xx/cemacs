@@ -396,3 +396,58 @@ fn rust_regex_syntax_in_isearch_and_query_replace() {
     assert_eq!(ed.active_buffer().text.to_string(), "123! and 456!");
     assert_eq!(ed.echo_msg.as_deref(), Some("Replaced 2 occurrence(s)"));
 }
+
+#[test]
+fn query_replace_refuses_read_only_buffers() {
+    for cmd in [CommandId::QueryReplace, CommandId::QueryReplaceRegexp] {
+        let mut ed = Editor::new(80, 24);
+        ed.active_buffer_mut().set_content("foo foo");
+        ed.active_buffer_mut().read_only = true;
+        ed.execute_command(cmd, None);
+        assert!(ed.minibuffer.is_none());
+        assert_eq!(ed.echo_msg.as_deref(), Some("Buffer is read-only"));
+        assert_eq!(ed.active_buffer().text.to_string(), "foo foo");
+    }
+
+    // If the buffer becomes read-only while a query-replace is active, a
+    // replacement key aborts without touching the buffer.
+    let mut ed = Editor::new(80, 24);
+    ed.active_buffer_mut().set_content("foo foo");
+    ed.execute_command(CommandId::QueryReplace, None);
+    type_str(&mut ed, "foo\nbar\n");
+    assert!(ed.query_replace.is_some());
+    ed.active_buffer_mut().read_only = true;
+    ed.handle_key(KeyStroke::char('y'));
+    assert!(ed.query_replace.is_none());
+    assert_eq!(ed.active_buffer().text.to_string(), "foo foo");
+    assert_eq!(ed.echo_msg.as_deref(), Some("Buffer is read-only"));
+}
+
+#[test]
+fn isearch_and_query_replace_share_smart_case_semantics() {
+    use cemacs::search::{ISearchState, QueryReplaceState, SearchDir};
+    let text = "École école ECOLE Straße";
+    for query in ["école", "École", "ECOLE", "straße"] {
+        let mut is = ISearchState::new(SearchDir::Forward, false, 0, 0);
+        is.query = query.to_string();
+        let is_pt = is.recompute(text, 0, true);
+        let is_match = is.current_match();
+        let mut qr = QueryReplaceState::new(false, query.to_string(), "X".to_string());
+        let qr_match = qr.find_next(text, 0);
+        assert_eq!(qr_match, is_match, "query {query}");
+        assert_eq!(is_pt.is_some(), is_match.is_some(), "query {query}");
+    }
+
+    // The rope-literal path falls back to the same regex engine for queries it
+    // cannot fold itself (non-ASCII smart-case), matching recompute().
+    let tb = cemacs::buffer::TextBuffer::from_str(text);
+    let mut is_lit = ISearchState::new(SearchDir::Forward, false, 0, 0);
+    is_lit.query = "école".to_string();
+    let lit_pt = is_lit.recompute_literal(&tb, 0, true);
+    let mut is_re = ISearchState::new(SearchDir::Forward, false, 0, 0);
+    is_re.query = "école".to_string();
+    let re_pt = is_re.recompute(text, 0, true);
+    assert_eq!(lit_pt, re_pt);
+    assert_eq!(is_lit.current_match(), is_re.current_match());
+    assert_eq!(is_lit.matches, is_re.matches);
+}

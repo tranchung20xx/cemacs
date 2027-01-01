@@ -1,5 +1,5 @@
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,12 +39,25 @@ fn line_for_byte_offset(path: &Path, offset: usize) -> usize {
 }
 
 fn line_for_pattern(path: &Path, pattern: &str) -> usize {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(file) = File::open(path) else {
         return 0;
     };
-    text.lines()
-        .position(|line| line.contains(pattern))
-        .unwrap_or(0)
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut line_no = 0usize;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return 0,
+            Ok(_) => {
+                if line.contains(pattern) {
+                    return line_no;
+                }
+                line_no += 1;
+            }
+            Err(_) => return 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,8 +189,18 @@ fn parse_etags(text: &str, root: &Path) -> Vec<TagEntry> {
 }
 
 fn parse_etags_header(header: &str, root: &Path) -> Option<PathBuf> {
-    let header = header.trim_end_matches('\r');
-    let (name, _size) = header.rsplit_once(',')?;
+    let header = header.trim_end_matches(['\r', '\n']);
+    // Standard headers are `filename,size`. Treat a trailing comma-separated
+    // number as the size only when present so filenames containing commas
+    // and simplified headers without a size both parse correctly.
+    let name = match header.rsplit_once(',') {
+        Some((name, size))
+            if !size.is_empty() && size.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            name
+        }
+        _ => header,
+    };
     if name.is_empty() {
         return None;
     }

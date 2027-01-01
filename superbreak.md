@@ -1,2 +1,2 @@
-using ropey crate for buffer(bye bye gap buffer)
-using syntect for syntax highlight(replace regex based highlight)
+- [x] using ropey crate for buffer(bye bye gap buffer)
+- [x] using syntect for syntax highlight(replace regex based highlight)

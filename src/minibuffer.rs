@@ -169,6 +169,15 @@ impl MinibufferMode {
         )
     }
 
+    /// Whether the bottom row should render inline fido completion candidates.
+    /// Query-replace prompts only navigate history with `M-n`/`M-p`.
+    pub fn shows_inline_completions(self) -> bool {
+        !matches!(
+            self,
+            MinibufferMode::QueryReplaceSearch | MinibufferMode::QueryReplaceWith
+        )
+    }
+
     pub fn accepts_match_on_ret(self) -> bool {
         matches!(
             self,
@@ -765,7 +774,7 @@ pub fn complete_path_fido(
     };
 
     let make_value = |display: &str| {
-        if dir == PathBuf::from(".") && !expanded.starts_with("./") {
+        if dir == Path::new(".") && !expanded.starts_with("./") {
             display.to_string()
         } else {
             let base = dir.to_string_lossy();
@@ -792,13 +801,17 @@ pub fn complete_path_fido(
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        // Follow symlinks so a link to a directory is offered with a trailing
+        // slash and can be descended into.
+        let is_dir = std::fs::metadata(entry.path())
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
         let suffix = if is_dir { "/" } else { "" };
         let display = format!("{name}{suffix}");
         let value = make_value(&display);
         items.push(CompletionCandidate { display, value });
     }
-    items.sort_by(|a, b| a.display.to_lowercase().cmp(&b.display.to_lowercase()));
+    items.sort_by_cached_key(|a| a.display.to_lowercase());
     flex_filter(&query, items)
 }
 

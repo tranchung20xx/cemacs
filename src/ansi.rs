@@ -25,6 +25,40 @@ pub struct AnsiSpan {
     pub style: AnsiStyle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum PendingEscape {
+    #[default]
+    None,
+    Esc,
+    Csi(Vec<u8>),
+    Osc,
+    OscEsc,
+}
+
+/// Stateful ANSI parser that carries both active SGR style and incomplete
+/// escape sequences across output lines.
+#[derive(Debug, Clone, Default)]
+pub struct AnsiParser {
+    style: AnsiStyle,
+    pending: PendingEscape,
+}
+
+impl AnsiParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn style(&self) -> AnsiStyle {
+        self.style
+    }
+
+    /// Parse one line, carrying style and unfinished escape sequences to the
+    /// next call.
+    pub fn parse_line(&mut self, input: &str) -> (String, Vec<AnsiSpan>) {
+        parse_ansi_line_state(input, self)
+    }
+}
+
 const ANSI16: [(u8, u8, u8); 16] = [
     (0x00, 0x00, 0x00),
     (0xcd, 0x00, 0x00),
@@ -67,31 +101,135 @@ fn ansi256(index: u8) -> Color {
     }
 }
 
-fn parse_extended(params: &[u16]) -> Option<(Color, usize)> {
-    match params.first().copied()? {
+fn parse_sgr_groups(params: &str) -> Vec<Vec<u16>> {
+    if params.is_empty() {
+        return Vec::new();
+    }
+    params
+        .split(';')
+        .map(|group| {
+            group
+                .split(':')
+                .map(|part| {
+                    if part.is_empty() {
+                        0
+                    } else {
+                        part.parse::<u16>().unwrap_or(0)
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn set_color(style: &mut AnsiStyle, target: u16, color: Color) {
+    if target == 38 {
+        style.fg = Some(color);
+    } else {
+        style.bg = Some(color);
+    }
+}
+
+/// Parse colon-form extended color parameters such as `38:5:196`,
+/// `38:2:r:g:b`, or `38:2:colorspace:r:g:b` (an empty colorspace yields
+/// `38:2::r:g:b`).
+fn parse_colon_color(group: &[u16]) -> Option<Color> {
+    match *group.get(1)? {
         5 => {
-            let idx = *params.get(1)?;
-            let idx = u8::try_from(idx).ok()?;
+            let idx = u8::try_from(*group.get(2)?).ok()?;
+            Some(ansi256(idx))
+        }
+        2 => {
+            let (r, g, b) = if group.len() >= 6 {
+                (
+                    u8::try_from(*group.get(3)?).ok()?,
+                    u8::try_from(*group.get(4)?).ok()?,
+                    u8::try_from(*group.get(5)?).ok()?,
+                )
+            } else if group.len() >= 5 {
+                (
+                    u8::try_from(*group.get(2)?).ok()?,
+                    u8::try_from(*group.get(3)?).ok()?,
+                    u8::try_from(*group.get(4)?).ok()?,
+                )
+            } else {
+                return None;
+            };
+            Some(Color::rgb(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+fn parse_semicolon_color(groups: &[Vec<u16>], start: usize) -> Option<(Color, usize)> {
+    let mode_group = groups.get(start)?;
+    if mode_group.len() != 1 {
+        return None;
+    }
+    match mode_group[0] {
+        5 => {
+            let idx_group = groups.get(start + 1)?;
+            if idx_group.len() != 1 {
+                return None;
+            }
+            let idx = u8::try_from(idx_group[0]).ok()?;
             Some((ansi256(idx), 2))
         }
         2 => {
-            let r = u8::try_from(*params.get(1)?).ok()?;
-            let g = u8::try_from(*params.get(2)?).ok()?;
-            let b = u8::try_from(*params.get(3)?).ok()?;
+            let r_group = groups.get(start + 1)?;
+            let g_group = groups.get(start + 2)?;
+            let b_group = groups.get(start + 3)?;
+            if r_group.len() != 1 || g_group.len() != 1 || b_group.len() != 1 {
+                return None;
+            }
+            let r = u8::try_from(r_group[0]).ok()?;
+            let g = u8::try_from(g_group[0]).ok()?;
+            let b = u8::try_from(b_group[0]).ok()?;
             Some((Color::rgb(r, g, b), 4))
         }
         _ => None,
     }
 }
 
-fn apply_sgr(style: &mut AnsiStyle, params: &[u16]) {
-    if params.is_empty() {
+fn apply_sgr(style: &mut AnsiStyle, groups: &[Vec<u16>]) {
+    if groups.is_empty() {
         *style = AnsiStyle::default();
         return;
     }
     let mut i = 0usize;
-    while i < params.len() {
-        let p = params[i];
+    while i < groups.len() {
+        let group = &groups[i];
+        if group.is_empty() {
+            i += 1;
+            continue;
+        }
+        if group.len() > 1 {
+            let p = group[0];
+            match p {
+                0 => *style = AnsiStyle::default(),
+                1 => style.bold = true,
+                22 => style.bold = false,
+                4 => style.underline = group.get(1).is_none_or(|&v| v != 0),
+                24 => style.underline = false,
+                7 => style.reverse = true,
+                27 => style.reverse = false,
+                30..=37 => style.fg = Some(ansi16((p - 30) as u8)),
+                39 => style.fg = None,
+                40..=47 => style.bg = Some(ansi16((p - 40) as u8)),
+                49 => style.bg = None,
+                90..=97 => style.fg = Some(ansi16((p - 90 + 8) as u8)),
+                100..=107 => style.bg = Some(ansi16((p - 100 + 8) as u8)),
+                38 | 48 => {
+                    if let Some(color) = parse_colon_color(group) {
+                        set_color(style, p, color);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        let p = group[0];
         match p {
             0 => *style = AnsiStyle::default(),
             1 => style.bold = true,
@@ -107,13 +245,10 @@ fn apply_sgr(style: &mut AnsiStyle, params: &[u16]) {
             90..=97 => style.fg = Some(ansi16((p - 90 + 8) as u8)),
             100..=107 => style.bg = Some(ansi16((p - 100 + 8) as u8)),
             38 | 48 => {
-                if let Some((color, consumed)) = parse_extended(&params[i + 1..]) {
-                    if p == 38 {
-                        style.fg = Some(color);
-                    } else {
-                        style.bg = Some(color);
-                    }
-                    i += consumed;
+                if let Some((color, consumed)) = parse_semicolon_color(groups, i + 1) {
+                    set_color(style, p, color);
+                    i += 1 + consumed;
+                    continue;
                 }
             }
             _ => {}
@@ -136,14 +271,11 @@ fn push_span(spans: &mut Vec<AnsiSpan>, start: usize, end: usize, style: AnsiSty
     spans.push(AnsiSpan { start, end, style });
 }
 
-/// Parse one output line, stripping ANSI escape sequences and returning the
-/// clean text plus styled char spans relative to that clean text. `state`
-/// carries the active SGR style across lines.
-pub fn parse_ansi_line(input: &str, state: &mut AnsiStyle) -> (String, Vec<AnsiSpan>) {
+fn parse_ansi_line_state(input: &str, parser: &mut AnsiParser) -> (String, Vec<AnsiSpan>) {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut spans = Vec::new();
-    let mut current = *state;
+    let mut current = parser.style;
     let mut seg_start = 0usize;
     let mut i = 0usize;
 
@@ -153,74 +285,88 @@ pub fn parse_ansi_line(input: &str, state: &mut AnsiStyle) -> (String, Vec<AnsiS
     };
 
     while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            if i + 1 >= bytes.len() {
-                // Truncated lone ESC: strip it.
-                i += 1;
-                continue;
+        let pending = std::mem::take(&mut parser.pending);
+        match pending {
+            PendingEscape::None => {
+                if bytes[i] == 0x1b {
+                    parser.pending = PendingEscape::Esc;
+                    i += 1;
+                } else {
+                    let ch = match input[i..].chars().next() {
+                        Some(c) => c,
+                        None => break,
+                    };
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
             }
-            match bytes[i + 1] {
+            PendingEscape::Esc => match bytes[i] {
                 b'[' => {
-                    // CSI: params/intermediates until final byte 0x40..=0x7e.
-                    let mut j = i + 2;
-                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
-                        j += 1;
-                    }
-                    if j >= bytes.len() {
-                        // Unterminated CSI: strip the rest of the line.
-                        break;
-                    }
-                    let final_byte = bytes[j];
-                    if final_byte == b'm' {
-                        let params_str = &input[i + 2..j];
-                        let params: Vec<u16> = if params_str.is_empty() {
-                            Vec::new()
-                        } else {
-                            params_str
-                                .split(';')
-                                .map(|part| part.split(':').next().unwrap_or("").parse::<u16>().ok())
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .map(|p| p.unwrap_or(0))
-                                .collect()
-                        };
+                    parser.pending = PendingEscape::Csi(Vec::new());
+                    i += 1;
+                }
+                b']' => {
+                    parser.pending = PendingEscape::Osc;
+                    i += 1;
+                }
+                0x1b => {
+                    parser.pending = PendingEscape::Esc;
+                    i += 1;
+                }
+                _ => {
+                    // Two-byte escape (charset, etc.): strip both bytes.
+                    i += 1;
+                }
+            },
+            PendingEscape::Csi(mut buf) => {
+                let b = bytes[i];
+                if (0x40..=0x7e).contains(&b) {
+                    if b == b'm' {
+                        let params_str = String::from_utf8_lossy(&buf);
+                        let groups = parse_sgr_groups(&params_str);
                         let before = current;
-                        apply_sgr(&mut current, &params);
+                        apply_sgr(&mut current, &groups);
                         if current != before {
                             flush(out.len(), &mut spans, &mut seg_start, before);
                         }
                     }
-                    i = j + 1;
-                }
-                b']' => {
-                    // OSC: terminated by BEL or ST (ESC \).
-                    let mut j = i + 2;
-                    while j < bytes.len() {
-                        if bytes[j] == 0x07 {
-                            j += 1;
-                            break;
-                        }
-                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            j += 2;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    i = j;
-                }
-                _ => {
-                    // Two-byte escape (charset, etc.): strip.
-                    i += 2;
+                    i += 1;
+                } else if b == 0x1b {
+                    parser.pending = PendingEscape::Esc;
+                    i += 1;
+                } else if buf.len() < 4096 {
+                    buf.push(b);
+                    parser.pending = PendingEscape::Csi(buf);
+                    i += 1;
+                } else {
+                    // Drop absurdly long unterminated CSI instead of growing
+                    // memory without bound.
+                    i += 1;
                 }
             }
-            continue;
+            PendingEscape::Osc => {
+                let b = bytes[i];
+                if b == 0x07 {
+                    // Terminated by BEL.
+                } else if b == 0x1b {
+                    parser.pending = PendingEscape::OscEsc;
+                } else {
+                    parser.pending = PendingEscape::Osc;
+                }
+                i += 1;
+            }
+            PendingEscape::OscEsc => {
+                let b = bytes[i];
+                if b == b'\\' || b == 0x07 {
+                    // Terminated by ST (ESC \) or BEL.
+                } else if b == 0x1b {
+                    parser.pending = PendingEscape::OscEsc;
+                } else {
+                    parser.pending = PendingEscape::Osc;
+                }
+                i += 1;
+            }
         }
-        let ch = match input[i..].chars().next() {
-            Some(c) => c,
-            None => break,
-        };
-        out.push(ch);
-        i += ch.len_utf8();
     }
 
     flush(out.len(), &mut spans, &mut seg_start, current);
@@ -228,8 +374,25 @@ pub fn parse_ansi_line(input: &str, state: &mut AnsiStyle) -> (String, Vec<AnsiS
         span.start = crate::buffer::str_byte_to_char(&out, span.start);
         span.end = crate::buffer::str_byte_to_char(&out, span.end);
     }
-    *state = current;
+    parser.style = current;
     (out, spans)
+}
+
+/// Parse one output line, stripping ANSI escape sequences and returning the
+/// clean text plus styled char spans relative to that clean text. `state`
+/// carries the active SGR style across lines.
+///
+/// This convenience wrapper does not carry incomplete escape sequences across
+/// calls; use [`AnsiParser::parse_line`] for streaming compiler output where a
+/// CSI or OSC sequence may span lines.
+pub fn parse_ansi_line(input: &str, state: &mut AnsiStyle) -> (String, Vec<AnsiSpan>) {
+    let mut parser = AnsiParser {
+        style: *state,
+        pending: PendingEscape::None,
+    };
+    let result = parser.parse_line(input);
+    *state = parser.style;
+    result
 }
 
 #[cfg(test)]
@@ -273,6 +436,41 @@ mod tests {
         assert_eq!(spans[0].style.fg, Some(Color::rgb(255, 0, 0)));
         assert_eq!(spans[0].style.bg, Some(Color::rgb(1, 2, 3)));
         assert!(state.fg.is_none() && state.bg.is_none());
+    }
+
+    #[test]
+    fn parses_colon_form_sgr_colors() {
+        let mut state = AnsiStyle::default();
+        let (text, spans) = parse_ansi_line(
+            "\x1b[38:5:196mX\x1b[48:2::1:2:3mY\x1b[38:2:4:5:6mZ\x1b[0m",
+            &mut state,
+        );
+        assert_eq!(text, "XYZ");
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].style.fg, Some(Color::rgb(255, 0, 0)));
+        assert_eq!(spans[1].style.fg, Some(Color::rgb(255, 0, 0)));
+        assert_eq!(spans[1].style.bg, Some(Color::rgb(1, 2, 3)));
+        assert_eq!(spans[2].style.fg, Some(Color::rgb(4, 5, 6)));
+        assert!(state.is_default());
+    }
+
+    #[test]
+    fn parser_carries_multiline_escapes_and_csi() {
+        let mut parser = AnsiParser::new();
+        let (text, spans) = parser.parse_line("\x1b]0;multi");
+        assert_eq!(text, "");
+        assert!(spans.is_empty());
+        let (text, spans) = parser.parse_line("line title\x07after");
+        assert_eq!(text, "after");
+        assert!(spans.is_empty());
+
+        let (text, _) = parser.parse_line("a\x1b[31");
+        assert_eq!(text, "a");
+        let (text, spans) = parser.parse_line("mred\x1b[0m");
+        assert_eq!(text, "red");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].style.fg, Some(ansi16(1)));
+        assert!(parser.style().is_default());
     }
 
     #[test]

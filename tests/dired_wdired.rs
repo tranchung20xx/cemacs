@@ -336,7 +336,7 @@ fn dired_auto_revert_updates_external_changes_and_preserves_point() {
     // Metadata (size) changes are also detected.
     fs::write(dir.join("b.txt"), "b-longer").unwrap();
     assert!(ed.poll_dired_auto_revert());
-    assert!(ed.poll_dired_auto_revert() == false);
+    assert!(!ed.poll_dired_auto_revert());
 
     // Wdired editing is skipped by auto-revert.
     ed.handle_key(KeyStroke::ctrl('x'));
@@ -586,6 +586,169 @@ fn dired_mark_updates_in_place_without_rebuilding_buffer() {
     assert!(ed.active_buffer().text.line_text(line).starts_with(' '));
     assert!(ed.active_buffer().text.line_text(next_line).starts_with(' '));
     assert!(!ed.active_buffer().modified);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mode_bits_preserve_setuid_setgid_sticky() {
+    let cases = [
+        (0o4755, "-rwsr-xr-x"),
+        (0o4644, "-rwSr--r--"),
+        (0o2755, "-rwxr-sr-x"),
+        (0o2644, "-rw-r-Sr--"),
+        (0o1777, "-rwxrwxrwt"),
+        (0o1666, "-rw-rw-rwT"),
+        (0o6755, "-rwsr-sr-x"),
+    ];
+    for (mode, text) in cases {
+        assert_eq!(format_mode_bits(mode, false, false), text);
+        assert_eq!(parse_mode_bits(text), Some(mode));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dired_preserves_special_bits_through_unchanged_wdired_commit() {
+    let dir = temp_dir("special_bits");
+    let file = dir.join("suid.bin");
+    fs::write(&file, "x").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o4755)).unwrap();
+
+    let state = cemacs::dired::DiredState::new(dir.clone()).unwrap();
+    let entry = state.entries.iter().find(|e| e.name == "suid.bin").unwrap();
+    assert_eq!(entry.mode_bits & 0o7777, 0o4755);
+    let orig = state.render_text();
+    assert!(orig.contains("-rwsr-xr-x"));
+    let wd = state.snapshot_for_wdired(orig.clone());
+    let lines: Vec<String> = orig.split('\n').map(String::from).collect();
+    let summary = apply_wdired_changes(&dir, &wd.snapshot, &lines).unwrap();
+    assert_eq!(summary.chmod_changed, 0);
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o4755);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn dired_opens_symlink_to_directory_as_directory() {
+    let dir = temp_dir("symlink_dir");
+    let target = dir.join("real");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("child.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+
+    let state = cemacs::dired::DiredState::new(dir.clone()).unwrap();
+    let link = state.entries.iter().find(|e| e.name == "link").unwrap();
+    assert!(link.is_symlink);
+    assert!(link.is_dir);
+
+    let mut ed = Editor::new(100, 30);
+    ed.open_directory(&dir).unwrap();
+    point_at_dired_name(&mut ed, "link");
+    ed.handle_key(KeyStroke::new(false, false, false, Key::Enter));
+    assert_eq!(ed.active_buffer().major_mode, ModeId::Dired);
+    assert_eq!(
+        ed.active_buffer().dired.as_ref().unwrap().dir,
+        fs::canonicalize(&target).unwrap()
+    );
+
+    // Removing a symlink-to-directory unlinks only the symlink.
+    let link_path = dir.join("link");
+    cemacs::dired::remove_entry(&link_path, true).unwrap();
+    assert!(fs::symlink_metadata(&link_path).is_err());
+    assert!(target.join("child.txt").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn wdired_rejects_target_that_is_dangling_symlink() {
+    let dir = temp_dir("dangling_collision");
+    fs::write(dir.join("a.txt"), "a").unwrap();
+    std::os::unix::fs::symlink("missing-target", dir.join("b.txt")).unwrap();
+
+    let state = cemacs::dired::DiredState::new(dir.clone()).unwrap();
+    let orig = state.render_text();
+    let wd = state.snapshot_for_wdired(orig.clone());
+    let lines: Vec<String> = orig
+        .split('\n')
+        .map(|l| {
+            if let Some(prefix) = l.strip_suffix(" a.txt") {
+                format!("{prefix} b.txt")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    let err = apply_wdired_changes(&dir, &wd.snapshot, &lines).unwrap_err();
+    assert!(err.contains("already exists"), "unexpected error: {err}");
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "a");
+    assert_eq!(
+        fs::read_link(dir.join("b.txt")).unwrap(),
+        PathBuf::from("missing-target")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn wdired_failure_rolls_back_renames_symlinks_and_chmods() {
+    use cemacs::dired::{DiredEntry, EntryMark, WdiredSnapshotItem};
+    let dir = temp_dir("wdired_rollback_all");
+    fs::write(dir.join("a.txt"), "A").unwrap();
+    fs::write(dir.join("c.txt"), "C").unwrap();
+    fs::set_permissions(dir.join("c.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink("oldtarget", dir.join("link")).unwrap();
+
+    let state = cemacs::dired::DiredState::new(dir.clone()).unwrap();
+    let orig = state.render_text();
+    let wd = state.snapshot_for_wdired(orig.clone());
+    let mut snapshot = wd.snapshot.clone();
+    let mut lines: Vec<String> = orig.split('\n').map(String::from).collect();
+
+    for line in &mut lines {
+        if let Some(prefix) = line.strip_suffix(" a.txt") {
+            *line = format!("{prefix} b.txt");
+        } else if line.ends_with(" c.txt") {
+            *line = line.replacen("-rw-r--r--", "-rwxr-xr-x", 1);
+        } else if let Some(prefix) = line.strip_suffix("link -> oldtarget") {
+            *line = format!("{prefix}link -> newtarget");
+        }
+    }
+    // Add a missing file whose chmod fails after earlier phases succeeded.
+    let missing_line = cemacs::dired::format_entry_line(&DiredEntry {
+        name: "missing.txt".to_string(),
+        is_dir: false,
+        is_symlink: false,
+        symlink_target: None,
+        mode_bits: 0o644,
+        size: 0,
+        mtime_secs: 0,
+        mark: EntryMark::None,
+    });
+    let missing_line = missing_line.replacen("-rw-r--r--", "-rwxr-xr-x", 1);
+    lines.push(missing_line);
+    snapshot.push(WdiredSnapshotItem {
+        name: "missing.txt".to_string(),
+        mode_bits: 0o644,
+        symlink_target: None,
+        is_symlink: false,
+    });
+
+    let err = apply_wdired_changes(&dir, &snapshot, &lines).unwrap_err();
+    assert!(err.contains("chmod"), "unexpected error: {err}");
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "A");
+    assert!(!dir.join("b.txt").exists());
+    assert_eq!(
+        fs::read_link(dir.join("link")).unwrap(),
+        PathBuf::from("oldtarget")
+    );
+    let c_mode = fs::metadata(dir.join("c.txt")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(c_mode, 0o644);
 
     let _ = fs::remove_dir_all(&dir);
 }

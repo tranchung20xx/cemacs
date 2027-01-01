@@ -10,7 +10,8 @@ use crate::buffer::{FileStamp, file_stamp};
 #[cfg(unix)]
 fn meta_mode_bits(meta: &fs::Metadata, _is_dir: bool) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o777
+    // Include setuid/setgid/sticky so an unchanged wdired row round-trips.
+    meta.permissions().mode() & 0o7777
 }
 
 #[cfg(not(unix))]
@@ -229,7 +230,14 @@ impl DiredState {
             return false;
         };
         let ft = meta.file_type();
-        if ft.is_dir() != entry.is_dir
+        // Directory-ness follows symlinks (a link to a directory opens as a
+        // directory), while mode/size/mtime come from the link itself.
+        let resolved_is_dir = if ft.is_symlink() {
+            fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+        } else {
+            ft.is_dir()
+        };
+        if resolved_is_dir != entry.is_dir
             || ft.is_symlink() != entry.is_symlink
             || meta_mode_bits(&meta, entry.is_dir) != entry.mode_bits
             || meta.len() != entry.size
@@ -375,7 +383,13 @@ pub fn read_directory(
         };
         let ft = meta.file_type();
         let is_symlink = ft.is_symlink();
-        let is_dir = ft.is_dir();
+        // Follow symlinks to decide whether this entry is a directory; keep
+        // link metadata below for mode/size/mtime display.
+        let is_dir = if is_symlink {
+            fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+        } else {
+            ft.is_dir()
+        };
         let symlink_target = if is_symlink {
             fs::read_link(&path)
                 .ok()
@@ -438,11 +452,22 @@ pub fn format_mode_bits(mode: u32, is_dir: bool, is_symlink: bool) -> String {
     } else {
         '-'
     });
-    for shift in [6, 3, 0] {
+    let specials = [0o4000u32, 0o2000, 0o1000];
+    for (idx, shift) in [6, 3, 0].into_iter().enumerate() {
         let bits = (mode >> shift) & 0o7;
         s.push(if bits & 4 != 0 { 'r' } else { '-' });
         s.push(if bits & 2 != 0 { 'w' } else { '-' });
-        s.push(if bits & 1 != 0 { 'x' } else { '-' });
+        let exec = bits & 1 != 0;
+        let special = mode & specials[idx] != 0;
+        let marker = match (idx, exec, special) {
+            (0 | 1, true, true) => 's',
+            (0 | 1, false, true) => 'S',
+            (2, true, true) => 't',
+            (2, false, true) => 'T',
+            (_, true, false) => 'x',
+            _ => '-',
+        };
+        s.push(marker);
     }
     s
 }
@@ -454,6 +479,7 @@ pub fn parse_mode_bits(perms: &str) -> Option<u32> {
     let bytes = perms.as_bytes();
     let mut mode = 0u32;
     let shifts = [6, 3, 0];
+    let specials = [0o4000u32, 0o2000, 0o1000];
     for (i, shift) in shifts.iter().enumerate() {
         let base = 1 + i * 3;
         let r = match bytes[base] {
@@ -466,14 +492,57 @@ pub fn parse_mode_bits(perms: &str) -> Option<u32> {
             b'-' => 0,
             _ => return None,
         };
-        let x = match bytes[base + 2] {
-            b'x' => 1,
-            b'-' => 0,
-            _ => return None,
+        let exec_byte = bytes[base + 2];
+        let (x, special) = if i < 2 {
+            match exec_byte {
+                b'x' => (1, false),
+                b'-' => (0, false),
+                b's' => (1, true),
+                b'S' => (0, true),
+                _ => return None,
+            }
+        } else {
+            match exec_byte {
+                b'x' => (1, false),
+                b'-' => (0, false),
+                b't' => (1, true),
+                b'T' => (0, true),
+                _ => return None,
+            }
         };
         mode |= (r | w | x) << shift;
+        if special {
+            mode |= specials[i];
+        }
     }
     Some(mode)
+}
+
+/// Convert Unix seconds to local civil time via the platform timezone
+/// database. Returns `None` on platforms without localtime support or if the
+/// conversion fails, so callers can fall back to UTC.
+#[cfg(unix)]
+fn localtime_parts(secs: i64) -> Option<(i64, u32, u32, u32, u32)> {
+    let time = libc::time_t::try_from(secs).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `time` and `tm` are valid, properly aligned pointers for the
+    // duration of the call, and `localtime_r` writes only into `tm`.
+    let result = unsafe { libc::localtime_r(&time, &mut tm) };
+    if result.is_null() {
+        return None;
+    }
+    Some((
+        i64::from(tm.tm_year) + 1900,
+        u32::try_from(tm.tm_mon + 1).ok()?,
+        u32::try_from(tm.tm_mday).ok()?,
+        u32::try_from(tm.tm_hour).ok()?,
+        u32::try_from(tm.tm_min).ok()?,
+    ))
+}
+
+#[cfg(not(unix))]
+fn localtime_parts(_secs: i64) -> Option<(i64, u32, u32, u32, u32)> {
+    None
 }
 
 fn format_mtime(secs: i64) -> String {
@@ -481,7 +550,8 @@ fn format_mtime(secs: i64) -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let (year, month, day, hour, min) = civil_from_unix(secs);
+    let (year, month, day, hour, min) =
+        localtime_parts(secs).unwrap_or_else(|| civil_from_unix(secs));
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -493,7 +563,7 @@ fn format_mtime(secs: i64) -> String {
     }
 }
 
-/// Howard Hinnant's civil-from-days algorithm (UTC, zero dependencies).
+/// Howard Hinnant's civil-from-days algorithm (UTC fallback).
 fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32) {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
@@ -518,11 +588,7 @@ pub fn format_entry_line(entry: &DiredEntry) -> String {
     let date = format_mtime(entry.mtime_secs);
     let mark = entry.mark.as_char();
     let size = format_size(entry.size);
-    let display_name = if entry.is_dir {
-        format!("{}", entry.name)
-    } else {
-        entry.name.clone()
-    };
+    let display_name = entry.name.clone();
     if let Some(target) = &entry.symlink_target {
         format!(
             "{mark} {perms} {size:>8} {date} {display_name} -> {target}"
@@ -608,8 +674,10 @@ pub fn apply_wdired_changes(
     }
 
     let mut renames: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
-    let mut chmods: Vec<(PathBuf, u32)> = Vec::new();
-    let mut symlinks: Vec<(PathBuf, String)> = Vec::new();
+    // (new path, new mode, original mode)
+    let mut chmods: Vec<(PathBuf, u32, u32)> = Vec::new();
+    // (new path, new target, original target)
+    let mut symlinks: Vec<(PathBuf, String, String)> = Vec::new();
 
     let mut source_set: HashSet<PathBuf> = HashSet::new();
     let mut target_set: HashSet<PathBuf> = HashSet::new();
@@ -670,20 +738,23 @@ pub fn apply_wdired_changes(
             && !orig.is_symlink
             && new_mode != orig.mode_bits
         {
-            chmods.push((new_path.clone(), new_mode));
+            chmods.push((new_path.clone(), new_mode, orig.mode_bits));
         }
 
         if orig.is_symlink
             && let Some(t) = new_target
             && orig.symlink_target.as_deref() != Some(t.as_str())
         {
-            symlinks.push((new_path, t));
+            let old_target = orig.symlink_target.clone().unwrap_or_default();
+            symlinks.push((new_path, t, old_target));
         }
     }
 
-    // Check collisions against untouched existing files.
+    // Check collisions against untouched existing files. Use symlink_metadata
+    // so a dangling symlink at the target is still treated as existing.
+    let path_exists = |p: &Path| fs::symlink_metadata(p).is_ok();
     for (_, _, dst) in &renames {
-        if dst.exists() && !source_set.contains(dst) {
+        if path_exists(dst) && !source_set.contains(dst) {
             return Err(format!(
                 "WDired: target '{}' already exists",
                 dst.display()
@@ -708,16 +779,30 @@ pub fn apply_wdired_changes(
     let mut summary = WdiredSummary::default();
     let mut applied_temp: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut applied_final: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut applied_symlinks: Vec<(PathBuf, String)> = Vec::new();
+    let mut applied_chmods: Vec<(PathBuf, u32)> = Vec::new();
 
-    let rollback = |applied_final: &[(PathBuf, PathBuf)],
+    // Undo everything applied so far in reverse order. Symlink and mode
+    // changes are restored at their post-rename paths before renames are
+    // unwound, so the reverse rename carries the original metadata back.
+    let rollback = |applied_chmods: &[(PathBuf, u32)],
+                    applied_symlinks: &[(PathBuf, String)],
+                    applied_final: &[(PathBuf, PathBuf)],
                     applied_temp: &[(PathBuf, PathBuf)]| {
+        for (path, old_mode) in applied_chmods.iter().rev() {
+            let _ = set_permissions_mode(path, *old_mode);
+        }
+        for (path, old_target) in applied_symlinks.iter().rev() {
+            let _ = fs::remove_file(path);
+            let _ = create_symlink(Path::new(old_target), path);
+        }
         for (src, dst) in applied_final.iter().rev() {
-            if dst.exists() {
+            if path_exists(dst) {
                 let _ = fs::rename(dst, src);
             }
         }
         for (src, tmp) in applied_temp.iter().rev() {
-            if tmp.exists() {
+            if path_exists(tmp) {
                 let _ = fs::rename(tmp, src);
             }
         }
@@ -727,7 +812,7 @@ pub fn apply_wdired_changes(
         match fs::rename(src, tmp) {
             Ok(()) => applied_temp.push((src.clone(), tmp.clone())),
             Err(e) => {
-                rollback(&applied_final, &applied_temp);
+                rollback(&applied_chmods, &applied_symlinks, &applied_final, &applied_temp);
                 return Err(format!("WDired: rename '{}' failed: {e}", src.display()));
             }
         }
@@ -738,7 +823,7 @@ pub fn apply_wdired_changes(
             && !parent.exists()
             && let Err(e) = fs::create_dir_all(parent)
         {
-            rollback(&applied_final, &applied_temp);
+            rollback(&applied_chmods, &applied_symlinks, &applied_final, &applied_temp);
             return Err(format!("WDired: cannot create '{}': {e}", parent.display()));
         }
         match fs::rename(src, dst) {
@@ -747,7 +832,7 @@ pub fn apply_wdired_changes(
                 summary.renamed += 1;
             }
             Err(e) => {
-                rollback(&applied_final, &applied_temp);
+                rollback(&applied_chmods, &applied_symlinks, &applied_final, &applied_temp);
                 return Err(format!(
                     "WDired: rename '{}' -> '{}' failed: {e}",
                     src.display(),
@@ -757,10 +842,19 @@ pub fn apply_wdired_changes(
         }
     }
 
-    for (path, target) in symlinks {
-        let _ = fs::remove_file(&path);
+    for (path, target, old_target) in symlinks {
+        if let Err(e) = fs::remove_file(&path) {
+            rollback(&applied_chmods, &applied_symlinks, &applied_final, &applied_temp);
+            return Err(format!(
+                "WDired: cannot replace symlink '{}': {e}",
+                path.display()
+            ));
+        }
+        // Record before creating: if create_symlink fails, rollback must still
+        // restore the original link.
+        applied_symlinks.push((path.clone(), old_target));
         if let Err(e) = create_symlink(Path::new(&target), &path) {
-            rollback(&applied_final, &applied_temp);
+            rollback(&applied_chmods, &applied_symlinks, &applied_final, &applied_temp);
             return Err(format!(
                 "WDired: symlink '{}' -> '{target}' failed: {e}",
                 path.display()
@@ -769,11 +863,12 @@ pub fn apply_wdired_changes(
         summary.symlinks_changed += 1;
     }
 
-    for (path, mode) in chmods {
+    for (path, mode, old_mode) in chmods {
         if let Err(e) = set_permissions_mode(&path, mode) {
-            rollback(&applied_final, &applied_temp);
+            rollback(&applied_chmods, &applied_symlinks, &applied_final, &applied_temp);
             return Err(format!("WDired: chmod '{}' failed: {e}", path.display()));
         }
+        applied_chmods.push((path, old_mode));
         summary.chmod_changed += 1;
     }
 
@@ -804,7 +899,12 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 pub fn remove_entry(path: &Path, is_dir: bool) -> io::Result<()> {
-    if is_dir {
+    // A symlink to a directory is reported as is_dir=true for navigation, but
+    // removing it must only unlink the symlink, never its target.
+    let is_symlink = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_dir && !is_symlink {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)

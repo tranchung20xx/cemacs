@@ -2,3 +2,4 @@
 .aider*
 config.yaml
 TAGS
+assets/syntaxes/*bin

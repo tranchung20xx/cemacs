@@ -45,30 +45,38 @@ pub fn char_display_width(ch: char, col: u16, tab_width: usize) -> u16 {
     }
 }
 
-/// Split a logical line into visual rows according to wrap/truncate rules.
-/// Always returns at least one row.
-pub fn layout_line_rows(
+/// Split a logical line into visual rows according to wrap/truncate rules,
+/// writing the result into a caller-owned buffer to avoid per-line allocation.
+/// Always leaves at least one row in `rows`.
+pub fn layout_line_rows_into(
     line: &str,
     content_width: u16,
     tab_width: usize,
     truncate: bool,
-) -> Vec<RowSpan> {
-    let char_len = line.chars().count();
+    rows: &mut Vec<RowSpan>,
+) {
+    rows.clear();
     if content_width == 0 {
-        return vec![RowSpan {
+        let char_len = line.chars().count();
+        rows.push(RowSpan {
             start: 0,
             end: char_len,
-        }];
+        });
+        return;
     }
     let tw = tab_width.max(1);
-    let mut rows = Vec::new();
     let mut row_start = 0usize;
     let mut col: u16 = 0;
+    let mut char_len = 0usize;
 
     for (idx, ch) in line.chars().enumerate() {
+        char_len = idx + 1;
         let w = char_display_width(ch, col, tw);
         if col.saturating_add(w) > content_width {
             if truncate {
+                // Truncate mode keeps a single span over the whole line so
+                // horizontal scrolling can reach characters past the edge.
+                char_len = line.chars().count();
                 break;
             }
             rows.push(RowSpan {
@@ -85,6 +93,18 @@ pub fn layout_line_rows(
         start: row_start,
         end: char_len,
     });
+}
+
+/// Split a logical line into visual rows according to wrap/truncate rules.
+/// Always returns at least one row.
+pub fn layout_line_rows(
+    line: &str,
+    content_width: u16,
+    tab_width: usize,
+    truncate: bool,
+) -> Vec<RowSpan> {
+    let mut rows = Vec::new();
+    layout_line_rows_into(line, content_width, tab_width, truncate, &mut rows);
     rows
 }
 
@@ -108,27 +128,28 @@ pub fn point_visual_position(
     tab_width: usize,
     truncate: bool,
 ) -> (usize, u16) {
-    let char_len = line.chars().count();
-    let pos = pos_in_line.min(char_len);
-    let rows = layout_line_rows(line, content_width, tab_width, truncate);
-    let mut chosen = rows.len().saturating_sub(1);
-    for (i, r) in rows.iter().enumerate() {
-        if pos < r.end {
-            chosen = i;
-            break;
+    // Compute the row and visual column in a single pass, matching the exact
+    // wrap/truncate rules of `layout_line_rows` without allocating rows.
+    let wrap = !truncate && content_width != 0;
+    let tw = tab_width.max(1);
+    let mut row_idx = 0usize;
+    let mut col: u16 = 0;
+    for (idx, ch) in line.chars().enumerate() {
+        let w = char_display_width(ch, col, tw);
+        if wrap && col.saturating_add(w) > content_width {
+            row_idx += 1;
+            if idx == pos_in_line {
+                return (row_idx, 0);
+            }
+            col = char_display_width(ch, 0, tw);
+        } else {
+            if idx == pos_in_line {
+                return (row_idx, col);
+            }
+            col = col.saturating_add(w);
         }
     }
-    if pos < rows[chosen].start {
-        // Clamp to row start for defensive safety.
-        return (chosen, 0);
-    }
-    let start = rows[chosen].start;
-    let tw = tab_width.max(1);
-    let mut col: u16 = 0;
-    for ch in line.chars().skip(start).take(pos - start) {
-        col = col.saturating_add(char_display_width(ch, col, tw));
-    }
-    (chosen, col)
+    (row_idx, col)
 }
 
 /// Slice a logical line from `buf` and split it into visual rows.

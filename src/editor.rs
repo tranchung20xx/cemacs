@@ -49,6 +49,8 @@ enum KeyLookup {
 
 pub struct Editor {
     pub buffers: Vec<Buffer>,
+    /// Safety fallback if an invariant violation ever empties `buffers`.
+    pub(crate) fallback_buffer: Buffer,
     /// Buffer ids ordered by most recent use (front = current/most recent).
     pub recent_buffers: Vec<BufferId>,
     pub next_buffer_id: usize,
@@ -104,6 +106,8 @@ pub struct Editor {
 impl Editor {
     pub fn new(width: u16, height: u16) -> Self {
         let scratch_id = BufferId(1);
+        let mut fallback = Buffer::new(BufferId(0), "*scratch*");
+        fallback.set_major_mode(ModeId::Fundamental);
         let mut scratch = Buffer::new(scratch_id, "*scratch*");
         scratch.set_major_mode(ModeId::Fundamental);
         scratch.set_content(
@@ -122,6 +126,7 @@ impl Editor {
         }
         let mut ed = Self {
             buffers: vec![scratch],
+            fallback_buffer: fallback,
             recent_buffers: vec![scratch_id],
             next_buffer_id: 2,
             windows: WindowNode::single(win),
@@ -211,17 +216,30 @@ impl Editor {
         self.windows
             .find(self.active_window)
             .map(|w| w.buffer_id)
-            .unwrap_or(self.buffers[0].id)
+            .or_else(|| self.buffers.first().map(|b| b.id))
+            .unwrap_or(self.fallback_buffer.id)
     }
 
     pub fn active_buffer(&self) -> &Buffer {
         let id = self.active_buffer_id();
-        self.buffers.iter().find(|b| b.id == id).unwrap()
+        self.buffers
+            .iter()
+            .find(|b| b.id == id)
+            .or_else(|| self.buffers.first())
+            .unwrap_or(&self.fallback_buffer)
     }
 
     pub fn active_buffer_mut(&mut self) -> &mut Buffer {
         let id = self.active_buffer_id();
-        self.buffers.iter_mut().find(|b| b.id == id).unwrap()
+        let idx = self
+            .buffers
+            .iter()
+            .position(|b| b.id == id)
+            .or(if self.buffers.is_empty() { None } else { Some(0) });
+        if let Some(buf) = idx.and_then(|i| self.buffers.get_mut(i)) {
+            return buf;
+        }
+        &mut self.fallback_buffer
     }
 
     /// Save the selected buffer's point into its window. Called before the
@@ -581,7 +599,7 @@ impl Editor {
 
     pub fn get_or_create_special_buffer(&mut self, name: &str, mode: ModeId, content: &str) -> BufferId {
         let content = content.trim_end_matches('\n');
-        let id = if let Some(existing) = self.buffers.iter_mut().find(|b| b.name == name) {
+        if let Some(existing) = self.buffers.iter_mut().find(|b| b.name == name) {
             existing.read_only = false;
             existing.set_content(content);
             existing.read_only = true;
@@ -595,8 +613,7 @@ impl Editor {
             b.set_major_mode(mode);
             self.buffers.push(b);
             id
-        };
-        id
+        }
     }
 
     pub fn show_special_buffer(&mut self, name: &str, mode: ModeId, content: &str) {
@@ -631,6 +648,7 @@ impl Editor {
     /// disk.
     /// - Unmodified buffer: reload silently and report the change.
     /// - Modified buffer: warn once and keep the user's edits.
+    ///
     /// Called from the main idle loop rather than from key handling.
     pub fn check_external_change(&mut self) -> bool {
         let active_id = self.active_buffer_id();
@@ -995,7 +1013,7 @@ impl Editor {
         {
             if c.is_ascii_digit() {
                 let d = (c as u8 - b'0') as i64;
-                self.prefix_arg = Some(match self.prefix_arg {
+                let arg = match self.prefix_arg {
                     Some(PrefixArg::Numeric(n)) => PrefixArg::Numeric(if n < 0 {
                         n.saturating_mul(10).saturating_sub(d)
                     } else {
@@ -1003,9 +1021,10 @@ impl Editor {
                     }),
                     Some(PrefixArg::Negative) => PrefixArg::Numeric(-d),
                     _ => PrefixArg::Numeric(d),
-                });
+                };
+                self.prefix_arg = Some(arg);
                 self.prefix_building = true;
-                self.echo_msg = Some(format!("{} ", self.prefix_arg.unwrap().count()));
+                self.echo_msg = Some(format!("{} ", arg.count()));
                 return true;
             }
             if c == '-' && self.prefix_arg.is_none() {
@@ -1023,7 +1042,7 @@ impl Editor {
         {
             if c.is_ascii_digit() {
                 let d = (c as u8 - b'0') as i64;
-                self.prefix_arg = Some(match self.prefix_arg {
+                let arg = match self.prefix_arg {
                     Some(PrefixArg::Numeric(n)) => PrefixArg::Numeric(if n < 0 {
                         n.saturating_mul(10).saturating_sub(d)
                     } else {
@@ -1031,8 +1050,9 @@ impl Editor {
                     }),
                     Some(PrefixArg::Negative) => PrefixArg::Numeric(-d),
                     _ => PrefixArg::Numeric(d),
-                });
-                self.echo_msg = Some(format!("C-u {}", self.prefix_arg.unwrap().count()));
+                };
+                self.prefix_arg = Some(arg);
+                self.echo_msg = Some(format!("C-u {}", arg.count()));
                 return true;
             }
             if c == '-' && matches!(self.prefix_arg, Some(PrefixArg::Universal(_))) {

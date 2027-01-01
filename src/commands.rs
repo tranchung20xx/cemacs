@@ -871,9 +871,15 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
         CommandId::ISearchForwardRegexp => start_isearch(ed, SearchDir::Forward, true),
         CommandId::ISearchBackwardRegexp => start_isearch(ed, SearchDir::Backward, true),
         CommandId::QueryReplace => {
+            if check_ro(ed) {
+                return;
+            }
             ed.open_minibuffer(MinibufferMode::QueryReplaceSearch, "Query replace: ", "");
         }
         CommandId::QueryReplaceRegexp => {
+            if check_ro(ed) {
+                return;
+            }
             let mut mb =
                 crate::minibuffer::Minibuffer::new(MinibufferMode::QueryReplaceSearch, "Query replace regexp: ", "");
             mb.extra = Some("regex".to_string());
@@ -924,7 +930,7 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
             };
             ed.prefix_arg = Some(next);
             ed.prefix_building = true;
-            ed.echo_msg = Some(format!("C-u ({})", ed.prefix_arg.unwrap().count()));
+            ed.echo_msg = Some(format!("C-u ({})", next.count()));
             return;
         }
         CommandId::SaveBuffersKillTerminal => {
@@ -1527,7 +1533,9 @@ fn move_vertical(ed: &mut Editor, delta: isize) {
     let win_id = ed.active_window;
     let goal = ed.windows.find(win_id).and_then(|w| w.goal_col);
     let buf_id = ed.active_buffer_id();
-    let buf = ed.buffers.iter_mut().find(|b| b.id == buf_id).unwrap();
+    let Some(buf) = ed.buffers.iter_mut().find(|b| b.id == buf_id) else {
+        return;
+    };
     let len = buf.text.len_chars();
     let point = buf.point.min(len);
     let line = buf.text.pos_to_line(point);
@@ -2086,7 +2094,9 @@ fn recompute_isearch(ed: &mut Editor, advance: bool) {
     let buf_id = ed.active_buffer_id();
     let new_pt = {
         let Editor { buffers, isearch, .. } = ed;
-        let buf = buffers.iter_mut().find(|b| b.id == buf_id).unwrap();
+        let Some(buf) = buffers.iter_mut().find(|b| b.id == buf_id) else {
+            return;
+        };
         let cur_pt = buf.point;
         let len = buf.text.len_chars();
         let use_rope = isearch
@@ -2115,6 +2125,11 @@ pub fn handle_query_replace_key(ed: &mut Editor, key: KeyStroke) {
     let Some(qr) = ed.query_replace.clone() else {
         return;
     };
+    if ed.active_buffer().read_only {
+        ed.query_replace = None;
+        ed.message("Buffer is read-only");
+        return;
+    }
     let Some((s, e)) = qr.current else {
         ed.query_replace = None;
         return;
@@ -2138,7 +2153,9 @@ pub fn handle_query_replace_key(ed: &mut Editor, key: KeyStroke) {
             let old_len = ed.active_buffer().text.len_chars();
             let replacement = {
                 let Editor { buffers, .. } = ed;
-                let buf = buffers.iter_mut().find(|b| b.id == buf_id).unwrap();
+                let Some(buf) = buffers.iter_mut().find(|b| b.id == buf_id) else {
+                    return;
+                };
                 let text = buf.search_text_snapshot();
                 qr.replace_all_from(text, s)
             };
@@ -2179,6 +2196,9 @@ fn apply_qr_once(ed: &mut Editor, s: usize, e: usize, qr: &QueryReplaceState) ->
     let repl = qr.expand_replacement(&matched);
     let len = repl.chars().count();
     let buf = ed.active_buffer_mut();
+    if buf.read_only {
+        return 0;
+    }
     buf.delete(s, e);
     buf.insert(s, &repl, false);
     buf.point = s + len;
@@ -2192,7 +2212,9 @@ fn advance_qr(ed: &mut Editor, from: usize) {
     let buf_id = ed.active_buffer_id();
     let found = {
         let Editor { buffers, query_replace, .. } = ed;
-        let buf = buffers.iter_mut().find(|b| b.id == buf_id).unwrap();
+        let Some(buf) = buffers.iter_mut().find(|b| b.id == buf_id) else {
+            return;
+        };
         let text = buf.search_text_snapshot();
         query_replace
             .as_mut()
@@ -2314,8 +2336,6 @@ pub fn refresh_minibuffer_completions(ed: &mut Editor) {
         }
         MinibufferMode::GotoLine
         | MinibufferMode::DiredChmod
-        | MinibufferMode::QueryReplaceSearch
-        | MinibufferMode::QueryReplaceWith
         | MinibufferMode::FindFileAtPoint
         | MinibufferMode::CommentPrefix
         | MinibufferMode::ShellCommand
@@ -2330,6 +2350,9 @@ pub fn refresh_minibuffer_completions(ed: &mut Editor) {
                 .collect();
             minibuffer::flex_filter(&val, items)
         }
+        // Query-replace prompts show no fido candidates; history is scrolled
+        // with M-n / M-p only.
+        MinibufferMode::QueryReplaceSearch | MinibufferMode::QueryReplaceWith => Vec::new(),
         _ => Vec::new(),
     };
 
@@ -2353,7 +2376,9 @@ pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
                 refresh_minibuffer_completions(ed);
                 return;
             }
-            let mini = ed.minibuffer.take().unwrap();
+            let Some(mini) = ed.minibuffer.take() else {
+                return;
+            };
             let literal = mini.value();
             let val = if mini.mode.accepts_match_on_ret() {
                 if mini.mode == MinibufferMode::KillBuffer && literal.is_empty() {
@@ -2373,7 +2398,9 @@ pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
         }
         // `C-j` (`icomplete-fido-exit`): always submit exact literal input.
         k if k == KeyStroke::ctrl('j') => {
-            let mini = ed.minibuffer.take().unwrap();
+            let Some(mini) = ed.minibuffer.take() else {
+                return;
+            };
             let val = mini.value();
             ed.history.push(mini.mode, val.clone());
             ed.save_history();
@@ -2492,11 +2519,12 @@ pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
         }
         k if k.code == Key::Backspace && (k.meta || k.ctrl) => {
             let mut updir = false;
-            if let Some(m) = ed.minibuffer.as_mut() {
-                if m.mode.is_path_mode() && m.backward_updir() {
-                    updir = true;
-                    dirty = true;
-                }
+            if let Some(m) = ed.minibuffer.as_mut()
+                && m.mode.is_path_mode()
+                && m.backward_updir()
+            {
+                updir = true;
+                dirty = true;
             }
             if !updir {
                 let killed = ed
@@ -2707,6 +2735,10 @@ fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Op
             refresh_minibuffer_completions(ed);
         }
         MinibufferMode::QueryReplaceWith => {
+            if ed.active_buffer().read_only {
+                ed.message("Buffer is read-only");
+                return;
+            }
             let Some(meta) = extra else { return };
             let (is_re, pat) = if let Some(rest) = meta.strip_prefix("R\0") {
                 (true, rest.to_string())
@@ -3094,7 +3126,9 @@ fn refresh_dired_buffer(ed: &mut Editor, id: BufferId, only_if_changed: bool) ->
         .map(|e| e.name.clone());
 
     let result = {
-        let state = ed.buffers[idx].dired.as_mut().unwrap();
+        let Some(state) = ed.buffers[idx].dired.as_mut() else {
+            return false;
+        };
         if only_if_changed {
             state.refresh_if_changed()
         } else {
@@ -3114,7 +3148,9 @@ fn refresh_dired_buffer(ed: &mut Editor, id: BufferId, only_if_changed: bool) ->
         return false;
     }
 
-    let state = ed.buffers[idx].dired.as_ref().unwrap();
+    let Some(state) = ed.buffers[idx].dired.as_ref() else {
+        return false;
+    };
     let text = state.render_text();
     let new_line = cur_name
         .and_then(|n| state.entries.iter().position(|e| e.name == n))
@@ -4043,7 +4079,11 @@ pub fn poll_compilation(ed: &mut Editor) -> bool {
             .unwrap_or_default();
         for l in lines {
             let (clean, spans) = match ed.compilation.as_mut() {
-                Some(comp) => crate::ansi::parse_ansi_line(&l, &mut comp.ansi_state),
+                Some(comp) => {
+                    let parsed = comp.ansi_parser.parse_line(&l);
+                    comp.ansi_state = comp.ansi_parser.style();
+                    parsed
+                }
                 None => (l.clone(), Vec::new()),
             };
             let buf_line = append_compilation_line(ed, &format!("{clean}\n"));

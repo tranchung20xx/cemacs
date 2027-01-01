@@ -91,19 +91,10 @@ impl InputDecodeMap {
 }
 
 /// Turns wire-level raw key events into canonical Emacs `KeyStroke`s.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct KeyRecognizer {
     pub layout: LayoutMap,
     pub decode_map: InputDecodeMap,
-}
-
-impl Default for KeyRecognizer {
-    fn default() -> Self {
-        Self {
-            layout: LayoutMap::us(),
-            decode_map: InputDecodeMap::default(),
-        }
-    }
 }
 
 impl KeyRecognizer {
@@ -458,7 +449,7 @@ fn unescape_bytes(s: &str) -> Option<Vec<u8>> {
                 if look.next() == Some('{') {
                     chars.next();
                     let mut hexs = String::new();
-                    while let Some(c) = chars.next() {
+                    for c in chars.by_ref() {
                         if c == '}' {
                             break;
                         }

@@ -55,8 +55,8 @@ pub fn syntax_set() -> &'static SyntaxSet {
     })
 }
 
-fn scope(s: &str) -> Scope {
-    Scope::new(s).expect("valid static scope")
+fn scope(s: &str) -> Option<Scope> {
+    Scope::new(s).ok()
 }
 
 struct ScopeRule {
@@ -68,10 +68,9 @@ fn scope_rules() -> &'static [ScopeRule] {
     static RULES: LazyLock<Vec<ScopeRule>> = LazyLock::new(|| {
         let mut rules = Vec::new();
         let mut add = |prefix: &str, kind: TokenKind| {
-            rules.push(ScopeRule {
-                prefix: scope(prefix),
-                kind,
-            });
+            if let Some(prefix) = scope(prefix) {
+                rules.push(ScopeRule { prefix, kind });
+            }
         };
         add("comment", TokenKind::Comment);
         add("punctuation.definition.comment", TokenKind::Comment);
@@ -123,7 +122,10 @@ fn classify_scope(s: Scope) -> Option<TokenKind> {
             return kind;
         }
         static SKIP: LazyLock<Vec<Scope>> = LazyLock::new(|| {
-            vec![scope("keyword.operator"), scope("string.unquoted")]
+            ["keyword.operator", "string.unquoted"]
+                .into_iter()
+                .filter_map(scope)
+                .collect()
         });
         let kind = if SKIP.iter().any(|skip| skip.is_prefix_of(s)) {
             Some(TokenKind::Default)

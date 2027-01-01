@@ -24,7 +24,7 @@ fn is_delimiter(c: char) -> bool {
 use crate::buffer::str_char_to_byte;
 
 fn trim_trailing_punctuation(s: &str) -> &str {
-    s.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+    s.trim_end_matches(['.', ',', ';', ':', '!', '?'])
 }
 
 /// Character index pair `(start, end)` of a double-quoted segment containing

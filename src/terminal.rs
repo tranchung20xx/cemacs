@@ -227,10 +227,9 @@ mod unix {
         });
         match registered {
             Ok(()) => Ok(flag),
-            Err(code) => Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("failed to register SIGWINCH handler: os error {code}"),
-            )),
+            Err(code) => Err(io::Error::other(format!(
+                "failed to register SIGWINCH handler: os error {code}"
+            ))),
         }
     }
 
@@ -252,6 +251,12 @@ mod unix {
         decoder: KeyDecoder,
         recognizer: KeyRecognizer,
         last_size: (u16, u16),
+    }
+
+    impl Default for UnixTty {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl UnixTty {
@@ -366,10 +371,10 @@ mod unix {
         fn duration_to_timespec_splits_seconds_and_nanos() {
             let ts = duration_to_timespec(Duration::from_millis(1250));
             assert_eq!(ts.tv_sec, 1);
-            assert_eq!(ts.tv_nsec as i64, 250_000_000);
+            assert_eq!(ts.tv_nsec, 250_000_000);
             let zero = duration_to_timespec(Duration::ZERO);
             assert_eq!(zero.tv_sec, 0);
-            assert_eq!(zero.tv_nsec as i64, 0);
+            assert_eq!(zero.tv_nsec, 0);
         }
     }
 }

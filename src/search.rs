@@ -104,7 +104,14 @@ impl ISearchState {
     }
 
     /// True when this search can scan the rope directly without a full
-    /// buffer snapshot (literal ASCII or case-sensitive literal).
+    /// buffer snapshot.
+    ///
+    /// This fast path is restricted to case-sensitive ASCII literal queries.
+    /// For such queries the rope matcher and the regex matcher used by
+    /// `recompute` / query-replace are guaranteed to return the same literal
+    /// occurrences. All other queries (regex and smart-case insensitive) use
+    /// `build_regex` so isearch and query-replace share one Unicode smart-case
+    /// folding strategy.
     pub fn can_use_rope_search(&self) -> bool {
         !self.is_regex && self.query.is_ascii() && !is_smart_case_insensitive(&self.query)
     }
@@ -184,14 +191,18 @@ impl ISearchState {
         anchor: usize,
         advance_same: bool,
     ) -> Option<usize> {
-        let prev_match = self.reset_recompute();
         if self.query.is_empty() {
+            self.reset_recompute();
             return Some(self.origin_point);
         }
         let case_insensitive = is_smart_case_insensitive(&self.query);
-        let matches = buf
-            .find_literal_matches_from(&self.query, 0, case_insensitive)
-            .unwrap_or_default();
+        let Some(matches) = buf.find_literal_matches_from(&self.query, 0, case_insensitive) else {
+            // Unsupported by the rope fast path (e.g. non-ASCII case folding):
+            // fall back to the same regex engine query-replace uses.
+            let text = buf.to_string();
+            return self.recompute(&text, anchor, advance_same);
+        };
+        let prev_match = self.reset_recompute();
         self.select_match(matches, prev_match, anchor, advance_same)
     }
 

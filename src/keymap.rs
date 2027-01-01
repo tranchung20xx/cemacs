@@ -260,7 +260,7 @@ define_commands! {
     ToggleLineNumbers => "display-line-numbers-mode", "Toggle line numbers in the gutter.";
     ToggleTruncateLines => "toggle-truncate-lines", "Toggle line truncation vs soft wrapping.";
     DeleteSelectionMode => "delete-selection-mode", "Toggle Delete Selection mode: typing or DEL replaces the active region.";
-    WhitespaceMode => "whitespace-mode", "Toggle visible whitespace (spaces as ·, tabs as ») and trim trailing whitespace on save.";
+    WhitespaceMode => "whitespace-mode", "Toggle visible whitespace (spaces as ⋅, tabs as ») and trim trailing whitespace on save.";
     DeleteTrailingWhitespace => "delete-trailing-whitespace", "Delete trailing spaces and tabs on every line of the buffer.";
     MarkSexp => "mark-sexp", "Set mark at point and move point past the next balanced expression.";
     CommentDwiM => "comment-dwim", "Comment or uncomment the current line or active region.";

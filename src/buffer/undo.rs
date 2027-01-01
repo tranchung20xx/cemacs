@@ -2,6 +2,15 @@ use crate::buffer::TextBuffer;
 
 const MAX_COALESCE_CHARS: usize = 20;
 
+/// Editor state captured immediately before an edit.
+#[derive(Debug, Clone, Copy)]
+pub struct PreEditState {
+    pub point: usize,
+    pub mark: Option<usize>,
+    pub mark_active: bool,
+    pub state: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UndoEdit {
     Insert { pos: usize, len: usize },
@@ -131,10 +140,7 @@ impl UndoLog {
         &mut self,
         pos: usize,
         text: &str,
-        pre_point: usize,
-        pre_mark: Option<usize>,
-        pre_mark_active: bool,
-        pre_state: u64,
+        pre: PreEditState,
         new_state: u64,
         coalesce: bool,
     ) {
@@ -156,9 +162,14 @@ impl UndoLog {
             group.after_state = new_state;
             self.coalesce_count += 1;
             self.last_insert_end = Some(pos + text.chars().count());
-            // Break coalescing right after whitespace.
-            if text.chars().next().is_some_and(|c| c.is_whitespace()) {
-                self.coalesce_count = MAX_COALESCE_CHARS;
+            // Break coalescing right after whitespace or once the coalesced
+            // group reaches the cap. Finalize the group so the next insert
+            // starts a fresh ChangeGroup rather than growing this one forever.
+            let whitespace = text.chars().next().is_some_and(|c| c.is_whitespace());
+            if whitespace || self.coalesce_count >= MAX_COALESCE_CHARS {
+                self.finalize_current();
+                self.coalesce_count = 0;
+                self.last_insert_end = None;
             }
             return;
         }
@@ -166,10 +177,10 @@ impl UndoLog {
         if self.current.is_none() {
             self.current = Some(ChangeGroup {
                 ops: Vec::new(),
-                point: pre_point,
-                mark: pre_mark,
-                mark_active: pre_mark_active,
-                before_state: pre_state,
+                point: pre.point,
+                mark: pre.mark,
+                mark_active: pre.mark_active,
+                before_state: pre.state,
                 after_state: new_state,
             });
         }
@@ -184,8 +195,11 @@ impl UndoLog {
         if coalesce && text.chars().count() == 1 {
             self.coalesce_count = 1;
             self.last_insert_end = Some(pos + text.chars().count());
-            if text.chars().next().is_some_and(|c| c.is_whitespace()) {
-                self.coalesce_count = MAX_COALESCE_CHARS;
+            let whitespace = text.chars().next().is_some_and(|c| c.is_whitespace());
+            if whitespace || self.coalesce_count >= MAX_COALESCE_CHARS {
+                self.finalize_current();
+                self.coalesce_count = 0;
+                self.last_insert_end = None;
             }
         } else {
             self.coalesce_count = 0;
@@ -197,10 +211,7 @@ impl UndoLog {
         &mut self,
         pos: usize,
         text: &str,
-        pre_point: usize,
-        pre_mark: Option<usize>,
-        pre_mark_active: bool,
-        pre_state: u64,
+        pre: PreEditState,
         new_state: u64,
     ) {
         if !self.enabled || text.is_empty() {
@@ -212,10 +223,10 @@ impl UndoLog {
         if self.current.is_none() {
             self.current = Some(ChangeGroup {
                 ops: Vec::new(),
-                point: pre_point,
-                mark: pre_mark,
-                mark_active: pre_mark_active,
-                before_state: pre_state,
+                point: pre.point,
+                mark: pre.mark,
+                mark_active: pre.mark_active,
+                before_state: pre.state,
                 after_state: new_state,
             });
         }
@@ -312,9 +323,7 @@ impl UndoLog {
             self.in_undo_chain = true;
         }
 
-        let Some(mut group) = self.undo_stack.pop() else {
-            return None;
-        };
+        let mut group = self.undo_stack.pop()?;
         let restore_point = group.point;
         let restore_mark = group.mark.map(|m| m.min(gap.len_chars()));
         let restore_mark_active = group.mark_active;
@@ -344,9 +353,7 @@ impl UndoLog {
     ) -> Option<(usize, Option<usize>, bool, u64)> {
         self.in_undo_chain = false;
         self.after_undo_break = false;
-        let Some(mut group) = self.redo_stack.pop() else {
-            return None;
-        };
+        let mut group = self.redo_stack.pop()?;
         let restore_point = group.point;
         let restore_mark = group.mark.map(|m| m.min(gap.len_chars()));
         let restore_mark_active = group.mark_active;

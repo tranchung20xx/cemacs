@@ -69,7 +69,7 @@ fn shift_for_insert(p: &mut usize, pos: usize, len: usize) {
 }
 
 fn shift_for_delete(p: &mut usize, start: usize, end: usize) {
-    let delta = end - start;
+    let delta = end.saturating_sub(start);
     if *p > end {
         *p -= delta;
     } else if *p > start {
@@ -245,14 +245,32 @@ impl Buffer {
             .or_else(|| self.major_mode.comment_prefix())
     }
 
+    /// Load `path` into a new buffer.
+    ///
+    /// Non-UTF-8 files are rejected with an explicit error. CRLF line endings
+    /// are normalized to `\n` in memory and the detected style is stored in
+    /// [`Buffer::eol`] so `save_to` can restore it. Mixed line-ending files
+    /// use their dominant style; a lone `\r` is treated as ordinary content.
     pub fn from_file(id: BufferId, name: impl Into<String>, path: &Path) -> io::Result<Self> {
-        let raw = fs::read_to_string(path)?;
-        let eol = if raw.contains("\r\n") {
+        let raw = fs::read(path)?;
+        let raw = String::from_utf8(raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} is not valid UTF-8 (invalid byte at offset {})",
+                    path.display(),
+                    e.utf8_error().valid_up_to()
+                ),
+            )
+        })?;
+        let crlf_count = raw.matches("\r\n").count();
+        let lf_only_count = raw.matches('\n').count().saturating_sub(crlf_count);
+        let eol = if crlf_count > lf_only_count {
             Eol::CrLf
         } else {
             Eol::Lf
         };
-        let normalized = if eol == Eol::CrLf {
+        let normalized = if crlf_count > 0 {
             raw.replace("\r\n", "\n")
         } else {
             raw
@@ -278,7 +296,13 @@ impl Buffer {
         self.save_to(&path)
     }
 
+    /// Write the buffer to `path`, using the buffer's detected EOL style.
+    ///
+    /// A buffer that did not previously visit a file is mode-detected from the
+    /// new filename/content. For an existing file buffer the current major
+    /// mode is preserved, so a mode set or changed by the user survives saves.
     pub fn save_to(&mut self, path: &Path) -> io::Result<usize> {
+        let had_path = self.path.is_some();
         let eol = self.eol;
         let mut len = 0usize;
         let mut crlf_buf = String::new();
@@ -313,9 +337,11 @@ impl Buffer {
         self.modified = false;
         self.saved_state_id = self.state_id;
         self.disk_conflict = false;
-        let first_line = self.text.line_text(0);
-        let mode = crate::modes::detect_mode(Some(path), &first_line);
-        self.set_major_mode(mode);
+        if !had_path {
+            let first_line = self.text.line_text(0);
+            let mode = crate::modes::detect_mode(Some(path), &first_line);
+            self.set_major_mode(mode);
+        }
         Ok(len)
     }
 
@@ -341,6 +367,9 @@ impl Buffer {
         if let Some(m) = self.mark.as_mut() {
             *m = (*m).min(len);
         }
+        for m in &mut self.mark_ring {
+            *m = (*m).min(len);
+        }
         for p in self.pins.iter_mut().flatten() {
             *p = (*p).min(len);
         }
@@ -359,6 +388,7 @@ impl Buffer {
         self.point = 0;
         self.mark = None;
         self.mark_active = false;
+        self.mark_ring.clear();
         for p in self.pins.iter_mut().flatten() {
             *p = 0;
         }
@@ -393,11 +423,8 @@ impl Buffer {
     }
 
     pub fn pin(&self, id: PinId) -> usize {
-        self.pins
-            .get(id.0)
-            .copied()
-            .flatten()
-            .expect("live pin")
+        // A stale/released pin falls back to the buffer start instead of panicking.
+        self.pins.get(id.0).copied().flatten().unwrap_or(0)
     }
 
     pub fn set_pin(&mut self, id: PinId, pos: usize) {
@@ -434,7 +461,7 @@ impl Buffer {
         if self.search_snapshot.is_none() {
             self.search_snapshot = Some(self.text.to_string());
         }
-        self.search_snapshot.as_deref().unwrap()
+        self.search_snapshot.as_deref().unwrap_or("")
     }
 
     /// Invalidate cached syntax after a text edit starting at `pos`.
@@ -491,7 +518,7 @@ impl Buffer {
         let mut line_buf = String::new();
         while self.syntax_cache.len() <= line {
             let line_idx = self.syntax_cache.len();
-            if line_idx % SYNTAX_CHECKPOINT_INTERVAL == 0
+            if line_idx.is_multiple_of(SYNTAX_CHECKPOINT_INTERVAL)
                 && self.syntax_checkpoints.last().map(|(i, _)| *i) != Some(line_idx)
             {
                 self.syntax_checkpoints.push((line_idx, state.clone()));
@@ -526,24 +553,17 @@ impl Buffer {
             return;
         }
         let pos = pos.min(self.text.len_chars());
-        let pre_point = self.point;
-        let pre_mark = self.mark;
-        let pre_mark_active = self.mark_active;
-        let pre_state = self.state_id;
-        let new_state = pre_state.wrapping_add(1);
+        let pre = crate::buffer::undo::PreEditState {
+            point: self.point,
+            mark: self.mark,
+            mark_active: self.mark_active,
+            state: self.state_id,
+        };
+        let new_state = pre.state.wrapping_add(1);
         self.text.insert(pos, s);
         self.state_id = new_state;
         self.invalidate_syntax_from(pos);
-        self.undo.record_insert(
-            pos,
-            s,
-            pre_point,
-            pre_mark,
-            pre_mark_active,
-            pre_state,
-            new_state,
-            coalesce,
-        );
+        self.undo.record_insert(pos, s, pre, new_state, coalesce);
         self.modified = self.state_id != self.saved_state_id;
         let inserted = s.chars().count();
         if let Some(m) = self.mark.as_mut() {
@@ -579,27 +599,26 @@ impl Buffer {
     }
 
     pub fn delete(&mut self, start: usize, end: usize) -> String {
-        if self.read_only || start >= end {
+        if self.read_only {
             return String::new();
         }
-        let end = end.min(self.text.len_chars());
-        let pre_point = self.point;
-        let pre_mark = self.mark;
-        let pre_mark_active = self.mark_active;
-        let pre_state = self.state_id;
-        let new_state = pre_state.wrapping_add(1);
+        let len = self.text.len_chars();
+        let start = start.min(len);
+        let end = end.min(len);
+        if start >= end {
+            return String::new();
+        }
+        let pre = crate::buffer::undo::PreEditState {
+            point: self.point,
+            mark: self.mark,
+            mark_active: self.mark_active,
+            state: self.state_id,
+        };
+        let new_state = pre.state.wrapping_add(1);
         let removed = self.text.delete(start, end);
         self.state_id = new_state;
         self.invalidate_syntax_from(start);
-        self.undo.record_delete(
-            start,
-            &removed,
-            pre_point,
-            pre_mark,
-            pre_mark_active,
-            pre_state,
-            new_state,
-        );
+        self.undo.record_delete(start, &removed, pre, new_state);
         self.modified = self.state_id != self.saved_state_id;
         let delta = end - start;
         if self.point > end {

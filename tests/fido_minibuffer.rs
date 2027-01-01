@@ -373,6 +373,31 @@ fn compile_prompt_has_no_fido_candidates_but_keeps_history_keys() {
 }
 
 #[test]
+fn query_replace_prompts_have_no_fido_candidates_but_keep_history_keys() {
+    for mode in [
+        MinibufferMode::QueryReplaceSearch,
+        MinibufferMode::QueryReplaceWith,
+    ] {
+        let mut ed = Editor::new(80, 24);
+        ed.history.push(mode, "foo".to_string());
+        ed.history.push(mode, "bar".to_string());
+        ed.open_minibuffer(mode, "Query replace: ", "f");
+
+        assert!(ed.minibuffer.as_ref().unwrap().candidates.is_empty());
+        type_str(&mut ed, "x");
+        assert!(ed.minibuffer.as_ref().unwrap().candidates.is_empty());
+
+        ed.handle_key(KeyStroke::meta('p'));
+        assert_eq!(ed.minibuffer.as_ref().unwrap().value(), "bar");
+        ed.handle_key(KeyStroke::meta('p'));
+        assert_eq!(ed.minibuffer.as_ref().unwrap().value(), "foo");
+        ed.handle_key(KeyStroke::meta('n'));
+        assert_eq!(ed.minibuffer.as_ref().unwrap().value(), "bar");
+        assert!(ed.minibuffer.as_ref().unwrap().candidates.is_empty());
+    }
+}
+
+#[test]
 fn switch_buffer_candidates_use_mru_previous_first_current_last() {
     let mut ed = Editor::new(100, 30);
     let ids: Vec<_> = ["alpha", "beta", "gamma"]
@@ -464,4 +489,21 @@ fn minibuffer_word_movement_and_kill_yank() {
     // C-Backspace behaves like M-DEL.
     ed.handle_key(KeyStroke::new(true, false, false, Key::Backspace));
     assert_eq!(value(&ed), "hello ");
+}
+
+#[cfg(unix)]
+#[test]
+fn fido_completion_follows_symlink_to_directory() {
+    let dir = temp_dir("symlink_completion");
+    fs::create_dir_all(dir.join("real")).unwrap();
+    fs::write(dir.join("real/child.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+
+    let cands = cemacs::minibuffer::complete_path_fido("", &dir, false, true);
+    let link = cands.iter().find(|c| c.display.starts_with("link")).unwrap();
+    assert_eq!(link.display, "link/");
+    let sub = cemacs::minibuffer::complete_path_fido("link/", &dir, false, true);
+    assert!(sub.iter().any(|c| c.display == "child.txt"));
+
+    let _ = fs::remove_dir_all(&dir);
 }

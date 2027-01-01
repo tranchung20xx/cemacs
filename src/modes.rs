@@ -287,6 +287,7 @@ fn highlight_dired(line: &str, spans: &mut Vec<Span>) {
     }
 }
 
+// TODO: check if it not affect to syntax highlighting, if not, remove it
 const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
     "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
