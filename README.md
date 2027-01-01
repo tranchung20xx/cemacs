@@ -8,77 +8,77 @@
 - This text editor has some minnor annoying that i lazy to tell llm to fix
 
 - This emacs clone has
-    emacs basic
-    dired(also wdired)
-    compile
-    fido(of course no vertical)
-    corfu and cape like completion
-    and some qol features that emacs should enable by default(hhey llm list it for me)
-    and --some-- 1 qol pakage built in(move line, multiple cursor, magit(in the future))
-    [async] shell command
-    fd + fido for fuzzy find file
-    grep mode(wgrep is not implemented)
+    - emacs basic
+    - dired(also wdired)
+    - compile
+    - fido(of course no vertical)
+    - corfu and cape like completion
+    - and some qol features that emacs should enable by default(hhey llm list it for me)
+    - and --some-- 1 qol pakage built in(move line, multiple cursor, magit(in the future))
+    - [async] shell command
+    - fd + fido for fuzzy find file
+    - grep mode(wgrep is not implemented)
 
 - Plan for future, help me
-    improve implemented things, make sure it work together
-    write in ./doded.md
-    simple config.toml
-    magit(or vc) clone for simple git client
+    - improve implemented things, make sure it work together
+    - write in ./doded.md
+    - simple config.toml
+    - magit(or vc) clone for simple git client
 
 - Not planed
-    operating system
-    game launcher
-    music player, image viewer
-    web browser
-    rssreader(idk emacs has this until see tsoding videos)
-    calendar
-    window manager
+    - operating system
+    - game launcher
+    - music player, image viewer
+    - web browser
+    - rssreader(idk emacs has this until see tsoding videos)
+    - calendar
+    - window manager
 
 - FAQ(nobody asked question):
     - why rust?
-        if i vibe code, i dont need/want to understand wtf is going on in my source code, so why not?
+        - if i vibe code, i dont need/want to understand wtf is going on in my source code, so why not?
 
     - why named cemacs?
-        it is emacs clone, so c(lone)emacs, ijk, c stand for the first letter in my name(chung)
+        - it is emacs clone, so c(lone)emacs, ijk, c stand for the first letter in my name(chung)
 
     - why this project exists?
-        i have free google ai plus licence, also 2$ deepseek api, lets gooo, also time of a useless students
+        - i have free google ai plus licence, also 2$ deepseek api, lets gooo, also time of a useless students
 
     - will i maintain this project or it will dead like other llm codebase?
-        yep, after my gg ai plus weekly reset :)), or my parents give me some money to 'ăn phở'
+        - yep, after my gg ai plus weekly reset :)), or my parents give me some money to 'ăn phở'
 
     - how to contribute?
-        i creates issues u fix that, or U READ THE LLM CREATED DODED.MD, USING YOUR LEFTOVER TOKEN AFTER A HARD WORKING DAY and i  will merge this
+        - i creates issues u fix that, or U READ THE LLM CREATED DODED.MD, USING YOUR LEFTOVER TOKEN AFTER A HARD WORKING DAY and i  will merge this
 
     - will this project has advanced feature like lsp(eglot) or treesitter?
-        no, to hard for me to implemented(i don't have much token for this), and this will become too much for me(llm), maybe lsp
+        - no, to hard for me to implemented(i don't have much token for this), and this will become too much for me(llm), maybe lsp
 
     - how to change themes?
-        clone, let llm change the theme.rs, build(and push the theme for me if you want)
+        - clone, let llm change the theme.rs, build(and push the theme for me if you want)
 
     - how to add more prog mode?
-        just like for themes but now is modes.rs
+        - just like for themes but now is modes.rs
 
     - will it has gui?
-        no, this project is TUI-only(gui is far future),
+        - no, this project is TUI-only(gui is far future),
 
     - will this project aim to replace gnu emacs?
-        haha, wtf are u talking about, never, never and never, u already know this
+        - haha, wtf are u talking about, never, never and never, u already know this
 
     - why i use emacs, not vim?
-        my hand little big to sit all the fingers on the home rows, so use vim make me feel not conformable, so now i like an pino
+        - my hand little big to sit all the fingers on the home rows, so use vim make me feel not conformable, so now i like an pino
 
     - is this editor fast?
-        not sure, but i will try with help of super fk sqlite.c file for tuning performance
+        - not sure, but i will try with help of super fk sqlite.c file for tuning performance
 
     - is it suckless?
-        no, it suck, emacs and suckless will never going with together
+        - no, it suck, emacs and suckless will never going with together
 
     - when 1.0?
-        until llm told that doen't need to add anything more
+        - until llm told that doen't need to add anything more
 
     - what features that i still need to open emacs when use this?
-        magit, i miss u C-x g
+        - magit, i miss u C-x g
 
 - Well, let have some emacs tips
     - remap caps to ctrl, bye bye emacs pinky, now u only has to learn pianokey board
