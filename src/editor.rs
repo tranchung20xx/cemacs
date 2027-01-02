@@ -1064,7 +1064,7 @@ impl Editor {
         false
     }
 
-    fn handle_quit(&mut self) {
+    pub(crate) fn handle_quit(&mut self) {
         if let Some(is) = self.isearch.take() {
             let orig_pt = is.origin_point;
             let orig_top = is.origin_top;

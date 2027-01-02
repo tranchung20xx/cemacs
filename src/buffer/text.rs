@@ -23,13 +23,6 @@ impl TextBuffer {
         Self { rope: Rope::new() }
     }
 
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Self {
-        Self {
-            rope: Rope::from_str(s),
-        }
-    }
-
     #[inline]
     pub fn len_chars(&self) -> usize {
         self.rope.len_chars()
@@ -56,6 +49,18 @@ impl TextBuffer {
         } else {
             self.rope.get_char(pos - 1)
         }
+    }
+
+    /// Iterate chars in `start_char..end_char` without allocating a slice string.
+    pub fn chars_in_range(
+        &self,
+        start_char: usize,
+        end_char: usize,
+    ) -> impl Iterator<Item = char> + '_ {
+        let len = self.len_chars();
+        let start = start_char.min(len);
+        let end = end_char.min(len).max(start);
+        self.rope.chars_at(start).take(end - start)
     }
 
     pub fn insert(&mut self, pos: usize, s: &str) {
@@ -157,29 +162,53 @@ impl TextBuffer {
         let mut char_pos = 0usize;
         let mut ws_start: Option<usize> = None;
         for chunk in self.rope.chunks() {
-            for ch in chunk.chars() {
-                match ch {
-                    ' ' | '\t' => {
-                        if ws_start.is_none() {
-                            ws_start = Some(char_pos);
+            if chunk.is_ascii() {
+                for (i, &b) in chunk.as_bytes().iter().enumerate() {
+                    match b {
+                        b' ' | b'\t' => {
+                            if ws_start.is_none() {
+                                ws_start = Some(char_pos + i);
+                            }
                         }
-                    }
-                    '\n' => {
-                        if let Some(start) = ws_start.take() {
-                            ranges.push((start, char_pos));
+                        b'\n' => {
+                            if let Some(start) = ws_start.take() {
+                                ranges.push((start, char_pos + i));
+                            }
                         }
-                    }
-                    _ => {
-                        ws_start = None;
+                        _ => ws_start = None,
                     }
                 }
-                char_pos += 1;
+                char_pos += chunk.len();
+            } else {
+                for ch in chunk.chars() {
+                    match ch {
+                        ' ' | '\t' => {
+                            if ws_start.is_none() {
+                                ws_start = Some(char_pos);
+                            }
+                        }
+                        '\n' => {
+                            if let Some(start) = ws_start.take() {
+                                ranges.push((start, char_pos));
+                            }
+                        }
+                        _ => ws_start = None,
+                    }
+                    char_pos += 1;
+                }
             }
         }
         if let Some(start) = ws_start {
             ranges.push((start, char_pos));
         }
         ranges
+    }
+
+    /// True when the whole buffer is ASCII (and therefore byte offsets equal
+    /// char offsets).
+    #[inline]
+    pub fn is_ascii(&self) -> bool {
+        self.rope.len_bytes() == self.rope.len_chars()
     }
 
     /// Find all non-overlapping literal occurrences of `query` at or after
@@ -200,8 +229,154 @@ impl TextBuffer {
         }
         let from = from_char.min(self.len_chars());
         let slice = self.rope.slice(from..);
-        let all_ascii = self.rope.len_bytes() == self.rope.len_chars();
-        literal_matches_in_chunks(slice.chunks(), from, query, case_insensitive, all_ascii)
+        let all_ascii = self.is_ascii();
+        let mut out = Vec::new();
+        scan_literal_matches(
+            slice.chunks(),
+            from,
+            query,
+            case_insensitive,
+            all_ascii,
+            |m| {
+                out.push(m);
+                true
+            },
+        );
+        Some(out)
+    }
+
+    /// Find all non-overlapping literal occurrences within `start_char..end_char`.
+    pub fn find_literal_matches_in_range(
+        &self,
+        query: &str,
+        start_char: usize,
+        end_char: usize,
+        case_insensitive: bool,
+    ) -> Option<Vec<(usize, usize)>> {
+        if query.is_empty() {
+            return Some(Vec::new());
+        }
+        if case_insensitive && !query.is_ascii() {
+            return None;
+        }
+        let len = self.len_chars();
+        let start = start_char.min(len);
+        let end = end_char.min(len).max(start);
+        let slice = self.rope.slice(start..end);
+        let all_ascii = self.is_ascii();
+        let mut out = Vec::new();
+        scan_literal_matches(
+            slice.chunks(),
+            start,
+            query,
+            case_insensitive,
+            all_ascii,
+            |m| {
+                out.push(m);
+                true
+            },
+        );
+        Some(out)
+    }
+
+    /// Find the first non-overlapping literal occurrence with start >= `from_char`.
+    pub fn find_literal_from(
+        &self,
+        query: &str,
+        from_char: usize,
+        case_insensitive: bool,
+    ) -> Option<(usize, usize)> {
+        if query.is_empty() || (case_insensitive && !query.is_ascii()) {
+            return None;
+        }
+        let from = from_char.min(self.len_chars());
+        let slice = self.rope.slice(from..);
+        let all_ascii = self.is_ascii();
+        let mut found = None;
+        scan_literal_matches(
+            slice.chunks(),
+            from,
+            query,
+            case_insensitive,
+            all_ascii,
+            |m| {
+                found = Some(m);
+                false
+            },
+        );
+        found
+    }
+
+    /// Find the last non-overlapping literal occurrence ending strictly before
+    /// `before_char`.
+    pub fn find_literal_last_ending_before(
+        &self,
+        query: &str,
+        before_char: usize,
+        case_insensitive: bool,
+    ) -> Option<(usize, usize)> {
+        if query.is_empty() || (case_insensitive && !query.is_ascii()) {
+            return None;
+        }
+        let len = self.len_chars();
+        let limit = before_char.min(len);
+        if limit == 0 {
+            return None;
+        }
+        let slice = self.rope.slice(..limit);
+        let all_ascii = self.is_ascii();
+        let mut found = None;
+        scan_literal_matches(
+            slice.chunks(),
+            0,
+            query,
+            case_insensitive,
+            all_ascii,
+            |m| {
+                if m.1 < limit {
+                    found = Some(m);
+                }
+                true
+            },
+        );
+        found
+    }
+
+    /// Find the last non-overlapping literal occurrence starting at or before
+    /// `max_start`.
+    pub fn find_literal_last_starting_at_or_before(
+        &self,
+        query: &str,
+        max_start: usize,
+        case_insensitive: bool,
+    ) -> Option<(usize, usize)> {
+        if query.is_empty() || (case_insensitive && !query.is_ascii()) {
+            return None;
+        }
+        let len = self.len_chars();
+        let limit = max_start
+            .saturating_add(query.chars().count())
+            .min(len);
+        if limit == 0 {
+            return None;
+        }
+        let slice = self.rope.slice(..limit);
+        let all_ascii = self.is_ascii();
+        let mut found = None;
+        scan_literal_matches(
+            slice.chunks(),
+            0,
+            query,
+            case_insensitive,
+            all_ascii,
+            |m| {
+                if m.0 <= max_start {
+                    found = Some(m);
+                }
+                true
+            },
+        );
+        found
     }
 
     pub fn trailing_newline_count(&self) -> usize {
@@ -235,17 +410,45 @@ impl TextBuffer {
     }
 }
 
-fn literal_matches_in_chunks<'a>(
+fn find_ci_ascii_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let m = needle.len();
+    if m == 0 || hay.len() < m {
+        return None;
+    }
+    let first = needle[0];
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let last_start = hay.len() - m;
+    let mut i = from;
+    while i <= last_start {
+        let found = if lower == upper {
+            memchr::memchr(lower, &hay[i..=last_start])?
+        } else {
+            memchr::memchr2(lower, upper, &hay[i..=last_start])?
+        };
+        let idx = i + found;
+        if hay[idx..idx + m].eq_ignore_ascii_case(needle) {
+            return Some(idx);
+        }
+        i = idx + 1;
+    }
+    None
+}
+
+/// Stream non-overlapping literal matches across rope chunks without building
+/// a full-buffer string. `sink` returns `false` to stop scanning early.
+fn scan_literal_matches<'a>(
     chunks: impl Iterator<Item = &'a str>,
     base_char: usize,
     query: &str,
     case_insensitive: bool,
     all_ascii: bool,
-) -> Option<Vec<(usize, usize)>> {
+    mut sink: impl FnMut((usize, usize)) -> bool,
+) {
     let needle = query.as_bytes();
     let m = needle.len();
-    let mut out = Vec::new();
-    if all_ascii && !case_insensitive {
+
+    if all_ascii {
         // Byte offsets are char offsets when the whole rope is ASCII.
         let mut tail = String::new();
         let mut hay_buf = String::new();
@@ -259,16 +462,31 @@ fn literal_matches_in_chunks<'a>(
                 hay_buf.push_str(chunk);
                 &hay_buf
             };
-            for (start, matched) in hay.match_indices(query) {
-                out.push((base + start, base + start + matched.len()));
+            let bytes = hay.as_bytes();
+            if case_insensitive {
+                let mut pos = 0usize;
+                while let Some(start) = find_ci_ascii_from(bytes, needle, pos) {
+                    let end = start + m;
+                    if !sink((base + start, base + end)) {
+                        return;
+                    }
+                    pos = end;
+                }
+            } else {
+                for start in memchr::memmem::find_iter(bytes, needle) {
+                    if !sink((base + start, base + start + m)) {
+                        return;
+                    }
+                }
             }
             let keep_from = hay.len().saturating_sub(m - 1);
             base += keep_from;
             tail.clear();
             tail.push_str(&hay[keep_from..]);
         }
-        return Some(out);
+        return;
     }
+
     let mut carry = String::new();
     let mut hay_buf = String::new();
     let mut boundaries: Vec<usize> = Vec::new();
@@ -294,21 +512,21 @@ fn literal_matches_in_chunks<'a>(
             let hay_bytes = hay.as_bytes();
             let mut i = 0usize;
             while i + m <= hay_bytes.len() {
-                if hay_bytes[i].eq_ignore_ascii_case(&needle[0])
-                    && hay_bytes[i..i + m]
-                        .iter()
-                        .zip(needle)
-                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                {
-                    out.push((to_char(i), to_char(i + m)));
-                    i += m;
+                if let Some(rel) = find_ci_ascii_from(hay_bytes, needle, i) {
+                    let end_byte = rel + m;
+                    if !sink((to_char(rel), to_char(end_byte))) {
+                        return;
+                    }
+                    i = end_byte;
                 } else {
-                    i += 1;
+                    break;
                 }
             }
         } else {
             for (start, matched) in hay.match_indices(query) {
-                out.push((to_char(start), to_char(start + matched.len())));
+                if !sink((to_char(start), to_char(start + matched.len()))) {
+                    return;
+                }
             }
         }
 
@@ -325,12 +543,30 @@ fn literal_matches_in_chunks<'a>(
             carry.push_str(&hay[keep_from..]);
         }
     }
-    Some(out)
 }
 
 impl fmt::Display for TextBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.rope.to_string())
+        for chunk in self.rope.chunks() {
+            f.write_str(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+impl From<&str> for TextBuffer {
+    fn from(s: &str) -> Self {
+        Self {
+            rope: Rope::from_str(s),
+        }
+    }
+}
+
+impl std::str::FromStr for TextBuffer {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from(s))
     }
 }
 

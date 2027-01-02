@@ -10,29 +10,29 @@
 - [x] wdired is a buffer so C-x C-s should working normally
 - [x] implemented M-C-SPC
 - [x] minimal whitespace-mode that show whitespace and tab, delete-trailing-whitespace when save
-[x] delete-selection-mode, also can press <Backspace>(DEL in emacs) to delete the marked region like modern text editor
-[x] add a way to save the M-x command history, save to a file in .config dir
-[x] find a smartly way to intergated with system clipboard
-[x] C-DEL(backspace) like M-DEL
-[x] C-; to comment
-[x] C-M-b, C-M-f
-[x] compilation mode can parse the `grep -rn` output
-[x] add grep-find command but using rg
-[x] add the fd mode to bulk find file in current directory through all folders, of course compatible with fido
-[x] temporary file, lock file should not show in it parent directory, instead it can save on .cache or ~/.local/share/state
-[x] add dired-dwim-target to easy move, copy
-[x] dired delete can move to trash if possible
-[x] the command which need the directory should rely on the current buffer working directory instead of terminal cwd
-[x] highlight the directory end with / in fido in minibuffer
-[x] header line in dired should in one line
-[x] add cursor blinking when not typing
-[x] add duplicate line command that does not change the vertical cursor position and cursor go to next line
-[x] add redo using C-?
-[x] add . to fido path completion (find-file, dired copy/move/dir) to choose the current directory
-[x] add dired auto revert when directory changes externally
-[x] remove the nlink number 1 column in dired format
-[x] dired cursor should go back to filename when moving up/down
-[x] make the incremental search highlight easy to see
+- [x] delete-selection-mode, also can press <Backspace>(DEL in emacs) to delete the marked region like modern text editor
+- [x] add a way to save the M-x command history, save to a file in .config dir
+- [x] find a smartly way to intergated with system clipboard
+- [x] C-DEL(backspace) like M-DEL
+- [x] C-; to comment
+- [x] C-M-b, C-M-f
+- [x] compilation mode can parse the `grep -rn` output
+- [x] add grep-find command but using rg
+- [x] add the fd mode to bulk find file in current directory through all folders, of course compatible with fido
+- [x] temporary file, lock file should not show in it parent directory, instead it can save on .cache or ~/.local/share/state
+- [x] add dired-dwim-target to easy move, copy
+- [x] dired delete can move to trash if possible
+- [x] the command which need the directory should rely on the current buffer working directory instead of terminal cwd
+- [x] highlight the directory end with / in fido in minibuffer
+- [x] header line in dired should in one line
+- [x] add cursor blinking when not typing
+- [x] add duplicate line command that does not change the vertical cursor position and cursor go to next line
+- [x] add redo using C-?
+- [x] add . to fido path completion (find-file, dired copy/move/dir) to choose the current directory
+- [x] add dired auto revert when directory changes externally
+- [x] remove the nlink number 1 column in dired format
+- [x] dired cursor should go back to filename when moving up/down
+- [x] make the incremental search highlight easy to see
 [x] delete trailling line combine in delete trailling whitespace mode and enable by default
 [x] region mark select highligh full line like emacs
 [x] change color cursor to an specific color instead of based on current char, change gruber theme cursor to its yellow
@@ -48,7 +48,7 @@
 [x] compile highlight only match partern, not entire line
 [x] add more color to compile, n and p in compilation move the cursor to the begin of error instead of jump to it
 [x] dtrt-indent like feature: detect indentation style (tabs/spaces and width) from buffer contents and use it for indentation
-[x] magit-like git interface: status buffer with stage/unstage, commit, diff, log, branch operations
+[ ] magit-like git interface: status buffer with stage/unstage, commit, diff, log, branch operations
 [x] find file at point should be find file but can do more
 [x] remove the trailing endline in M-x compile and other commands
 [x] move line also compatible with marked region (selected line block moves with point/mark and selection)
@@ -56,14 +56,14 @@
 [x] change the ffap to C-x C-d
 - [x] add RET-and-indent for programming modes with basic brace/colon indentation
 - [~]rectangle-mark-mode will be replaced by multiple cursor
-- ffap has the ux of file-find like emacs: found target opens Find file prompt prefilled for editing + RET; no target opens Find file prompt; missing path opens new-file buffer
+- [x] ffap has the ux of file-find like emacs: found target opens Find file prompt prefilled for editing + RET; no target opens Find file prompt; missing path opens new-file buffer
 - [x] add the / to the dired buffer name and highlight it in list buffer/fido (done); directory entries inside the dired buffer already omit trailing /
 - [x] fix the M-b M-f and other movement key for minibuffer, minibuffer can interactive like normal buffer
 - [x] add history to M-x(.config/cemacs/history)
-- add simple snippet system
+- [x] add simple snippet system
 - [x] add real emacs M-C-b M-C-f (forward-sexp/backward-sexp)
 - [x] add way to add comment syntax to buffer if not found
-- use rust regex syntax instead of emacs for easy code
+- [x] use rust regex syntax instead of emacs for easy code
 - [x] find file always show hiddens file
 - [x] add flex pattern matching to fido (completion-styles '(flex))
 - [x] add java prog mode
@@ -99,24 +99,32 @@
 - find a crate to handle system clipboard, hardcoded seem to be not good
 - optimize the flex completion
 - generate-tags command should be aync and create a message when created success or not
-- C-x k should prefer current buffer to easy kill
-- Fix M-y to show a list of yank history, fido to choose, and pop yank like emacs
-- path completion ~ do do not expand to full path to /home/user
-- add prog mode indent using TAB, with the indentation rules build up on syntect
+- [x] C-x k should prefer current buffer to easy kill
+- [x] Fix M-y to show a list of yank history, fido to choose, and pop yank like emacs
+- [x] path completion ~ do do not expand to full path to /home/user
+- [x] add prog mode indent using TAB, with the indentation rules build up on syntect
 - refactor move all test from src/ to tests/
 - xref-like window
 - add a simple TOML config file (~/.config/cemacs/config.toml) for editor settings, key bindings, ordered decode rules, and layout overrides, with keys.conf fallback and reload support (delay forever)
-- don't show fido in some mode shell command, async shell, query replace, in yes no prompt, in tags find definition
-- change the fido unselected text color same as normal buffer text
-- add query replace in region
-- don't need to show history in fido in ffap, instead show like find-file
-- scan and fit the editor command behaviour to match with them in gnu emacs, find the lack of command behaviour, also add some safe guard
-- add a message when error jumps in compilation go to file not exists
-- check modes.rs when const PROG_KEYWORD is not affect syntect highlight, remove it
-- tags file choose should show like find file
-- remove $ annoying when toogle truncates line also \ when in normal visual line
+- [x] don't show fido in some mode shell command, async shell, query replace, in yes no prompt, in tags find definition
+- [x] change the fido unselected text color same as normal buffer text
+- [x] add query replace in region
+- [x] don't need to show history in fido in ffap, instead show like find-file
+- [~] scan and fit the editor command behaviour to match with them in gnu emacs, find the lack of command behaviour, also add some safe guard (first pass: simple C-x C-c unsaved-buffer warning, automatic revert-buffer with message, real keyboard-quit cancel path, read-only join-line)
+- [x] add a message when error jumps in compilation go to file not exists
+- [x] check modes.rs when const PROG_KEYWORD is not affect syntect highlight, remove it
+- [x] tags file choose should show like find file
+- [x] remove $ annoying when toogle truncates line also \ when in normal visual line mode
 - add more test suite
-- add modes recognize through buffer name
+- [x] add modes recognize through buffer name
+- [x] make mark undo/redo and other editor command work in minibuffer, minibuffer is buffer
+- [x] fix minibuffer like shellcommand, compile, ... can not paste from system clipboard
+- [x] make M-C-SPC more like emacs
+- [x] support file completion(without ./ to active) in some mode like compilation, shell command, ...
+- [x] fix the C-y in minibuffer, also for other key
+- find some tricks apply by other popular text editor and tell what to apply
+- command line in region also unmark the region
+- make region command action work in minibuffer
 
 - continue optimizing text editor raw performance, using sqlite-amalgamation.c, focus on ropey and syntect
 - [~] multiple cursors (removed previous implementation; deferred to do later) find a crate to reduce the work

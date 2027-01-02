@@ -79,37 +79,44 @@ pub fn context_at(buf: &mut Buffer, point: usize) -> Option<CompletionContext> {
     let point = point.min(len);
     let line = buf.text.pos_to_line(point);
     let (line_start, _) = buf.text.line_range(line);
-    let before = buf.text.slice(line_start, point);
-    let before_len = before.chars().count();
-    let path_len = before
-        .chars()
-        .rev()
-        .take_while(|&ch| is_path_token_char(ch))
-        .count();
-    let path_start = before_len - path_len;
-    if path_len > 0 {
-        let path_token: String = before.chars().skip(path_start).collect();
+
+    let mut path_start = point;
+    while path_start > line_start {
+        let Some(ch) = buf.text.char_before(path_start) else {
+            break;
+        };
+        if !is_path_token_char(ch) {
+            break;
+        }
+        path_start -= 1;
+    }
+    if path_start < point {
+        let path_token = buf.text.slice(path_start, point);
         if is_path_like(&path_token) {
             return Some(CompletionContext {
-                start: line_start + path_start,
+                start: path_start,
                 prefix: path_token,
                 path_like: true,
             });
         }
     }
 
-    let word_len = before
-        .chars()
-        .rev()
-        .take_while(|&ch| is_word_char(ch))
-        .count();
-    if word_len == 0 {
+    let mut word_start = point;
+    while word_start > line_start {
+        let Some(ch) = buf.text.char_before(word_start) else {
+            break;
+        };
+        if !is_word_char(ch) {
+            break;
+        }
+        word_start -= 1;
+    }
+    if word_start == point {
         return None;
     }
-    let word_start = before_len - word_len;
-    let prefix: String = before.chars().skip(word_start).collect();
+    let prefix = buf.text.slice(word_start, point);
     Some(CompletionContext {
-        start: line_start + word_start,
+        start: word_start,
         prefix,
         path_like: false,
     })
@@ -144,6 +151,7 @@ fn collect_dabbrev(
     let mut scanned = 0usize;
     let ids = ordered_buffer_ids(ed);
     let ids_to_scan = if manual { &ids[..] } else { &ids[..ids.len().min(1)] };
+    let mut word = String::new();
     'buffers: for &id in ids_to_scan {
         let Some(buf) = ed.buffers.iter().find(|b| b.id == id) else {
             continue;
@@ -157,26 +165,26 @@ fn collect_dabbrev(
             break;
         }
         let is_active = id == active_id;
-        let (slice, base_offset): (String, usize) = if manual {
-            let len = buf.text.len_chars();
-            let end = remaining.min(len);
-            (buf.text.slice(0, end), 0)
+        word.clear();
+        let len = buf.text.len_chars();
+        let (scan_start, scan_end) = if manual {
+            (0, remaining.min(len))
         } else {
             // Automatic completion only needs a bounded window around point
-            // in the current buffer, not a full-buffer copy.
-            let len = buf.text.len_chars();
+            // in the current buffer.
             let center = active_point.min(len);
             let start = center.saturating_sub(remaining / 2);
-            let end = (center.saturating_add(remaining / 2)).min(len);
-            (buf.text.slice(start, end), start)
+            let end = center.saturating_add(remaining / 2).min(len);
+            (start, end)
         };
-        let active_rel = active_point.saturating_sub(base_offset);
-        let mut word_start: Option<usize> = None;
+        if scan_start >= scan_end {
+            continue;
+        }
         let mut consider = |word: &str, start: usize, end: usize| -> bool {
             if word.is_empty() {
                 return false;
             }
-            if is_active && start <= active_rel && active_rel <= end {
+            if is_active && active_point >= start && active_point <= end {
                 return false;
             }
             let matches = if prefix_lower.is_ascii() && word.is_ascii() {
@@ -196,29 +204,30 @@ fn collect_dabbrev(
             }
             false
         };
-        let mut word_start_byte: Option<(usize, usize)> = None;
-        let mut char_idx = 0usize;
-        for (byte_idx, ch) in slice.char_indices() {
+        let mut word_start = scan_start;
+        for (offset, ch) in buf.text.chars_in_range(scan_start, scan_end).enumerate() {
+            let char_pos = scan_start + offset;
             if is_word_char(ch) {
-                if word_start.is_none() {
-                    word_start = Some(char_idx);
-                    word_start_byte = Some((byte_idx, char_idx));
+                if word.is_empty() {
+                    word_start = char_pos;
                 }
-            } else if let Some((wb, wc)) = word_start_byte.take() {
-                let _ = word_start.take();
-                if consider(&slice[wb..byte_idx], wc, char_idx) {
+                word.push(ch);
+            } else if !word.is_empty() {
+                let done = consider(&word, word_start, char_pos);
+                word.clear();
+                if done {
                     break 'buffers;
                 }
             }
-            char_idx += 1;
         }
-        if let Some((wb, wc)) = word_start_byte {
-            let _ = word_start.take();
-            if consider(&slice[wb..], wc, char_idx) {
+        if !word.is_empty() {
+            let done = consider(&word, word_start, scan_end);
+            word.clear();
+            if done {
                 break 'buffers;
             }
         }
-        scanned += char_idx;
+        scanned += scan_end - scan_start;
     }
 }
 

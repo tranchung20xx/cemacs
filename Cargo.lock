@@ -53,6 +53,7 @@ name = "cemacs"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "memchr",
  "os_pipe",
  "regex",
  "ropey",

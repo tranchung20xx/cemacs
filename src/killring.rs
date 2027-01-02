@@ -80,4 +80,16 @@ impl KillRing {
     pub fn current(&self) -> Option<&str> {
         self.entries.get(self.yank_index).map(String::as_str)
     }
+
+    /// Return all kill-ring entries from newest to oldest.
+    pub fn all_entries(&self) -> Vec<String> {
+        self.entries.iter().rev().cloned().collect()
+    }
+
+    /// Point `yank_index` at the newest entry matching `text`, if present.
+    pub fn select_entry(&mut self, text: &str) {
+        if let Some(idx) = self.entries.iter().rposition(|e| e == text) {
+            self.yank_index = idx;
+        }
+    }
 }

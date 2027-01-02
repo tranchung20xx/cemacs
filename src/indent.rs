@@ -1,3 +1,4 @@
+use crate::buffer::TextBuffer;
 use crate::modes::ModeId;
 
 /// Compute the indentation to insert after a newline inserted at
@@ -55,6 +56,68 @@ pub fn indentation_for_newline(
         _ => return leading.to_string(),
     }
     indent
+}
+
+/// Compute the preferred leading indentation for `line_idx` in programming
+/// modes using surrounding brace/colon/Python block structure (used by both
+/// RET and TAB indentation commands).
+pub fn indentation_for_line(
+    mode: ModeId,
+    text: &TextBuffer,
+    line_idx: usize,
+    tab_width: usize,
+    indent_tabs_mode: bool,
+) -> String {
+    let mut current = String::new();
+    text.append_line_into(line_idx, &mut current);
+    if !mode.auto_indents_on_ret() {
+        return current;
+    }
+    let mut depth: usize = 0;
+    let mut line_buf = String::new();
+    for i in 0..line_idx.min(text.line_count()) {
+        text.append_line_into(i, &mut line_buf);
+        if line_buf.trim().is_empty() {
+            continue;
+        }
+        depth = depth.saturating_add(net_indent_delta(mode, &line_buf));
+    }
+    if starts_with_closer(current.trim_start()) {
+        depth = depth.saturating_sub(1);
+    }
+    let unit = indent_unit(tab_width, indent_tabs_mode);
+    unit.repeat(depth)
+}
+
+fn net_indent_delta(mode: ModeId, line: &str) -> usize {
+    let trimmed = line.trim();
+    match mode {
+        ModeId::Python => usize::from(trimmed.ends_with(':')),
+        ModeId::Rust
+        | ModeId::C
+        | ModeId::Cpp
+        | ModeId::CSharp
+        | ModeId::Go
+        | ModeId::Java
+        | ModeId::JavaScript
+        | ModeId::TypeScript
+        | ModeId::Php
+        | ModeId::Css
+        | ModeId::Json => {
+            let opens = trimmed.chars().filter(|&c| matches!(c, '{' | '(' | '[')).count();
+            let closes = trimmed.chars().filter(|&c| matches!(c, '}' | ')' | ']')).count();
+            opens.saturating_sub(closes)
+        }
+        _ => 0,
+    }
+}
+
+pub fn leading_ws(line: &str) -> &str {
+    let len = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    &line[..len]
 }
 
 fn ends_with_opener(text: &str) -> bool {

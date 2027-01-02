@@ -19,7 +19,7 @@ fn insert_delete_roundtrip_ascii_and_utf8() {
 
 #[test]
 fn line_index_and_line_col_roundtrip() {
-    let mut tb = TextBuffer::from_str("first\nsecond line\n日本語\n");
+    let mut tb = TextBuffer::from("first\nsecond line\n日本語\n");
     assert_eq!(tb.line_count(), 4);
     assert_eq!(tb.line_text(0), "first");
     assert_eq!(tb.line_text(1), "second line");
@@ -46,7 +46,7 @@ fn line_index_and_line_col_roundtrip() {
 
 #[test]
 fn line_breaks_are_newline_only() {
-    let tb = TextBuffer::from_str("a\rb\u{2028}c\nd");
+    let tb = TextBuffer::from("a\rb\u{2028}c\nd");
     assert_eq!(tb.line_count(), 2);
     assert_eq!(tb.line_text(0), "a\rb\u{2028}c");
     assert_eq!(tb.line_text(1), "d");
@@ -56,7 +56,7 @@ fn line_breaks_are_newline_only() {
 
 #[test]
 fn byte_offsets_convert_to_char_offsets() {
-    let tb = TextBuffer::from_str("aé日z");
+    let tb = TextBuffer::from("aé日z");
     assert_eq!(tb.byte_to_char(0), 0);
     assert_eq!(tb.byte_to_char(1), 1);
     assert_eq!(tb.byte_to_char(3), 2);
@@ -116,7 +116,7 @@ fn literal_chunk_search_matches_string_model_across_chunks() {
         s.push_str(&"é".repeat(30));
         s.push('\n');
     }
-    let tb = TextBuffer::from_str(&s);
+    let tb = TextBuffer::from(s.as_str());
     let expected: Vec<(usize, usize)> = s
         .match_indices("needle")
         .map(|(b, m)| {

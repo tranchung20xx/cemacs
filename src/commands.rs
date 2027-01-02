@@ -6,7 +6,7 @@ use crate::keymap::{self, ALL_COMMANDS, CommandId, Key, KeyStroke};
 use crate::layout::{self, RowSpan};
 use crate::minibuffer::{self, MinibufferMode};
 use crate::modes::ModeId;
-use crate::search::{ISearchState, QueryReplaceState, SearchDir};
+use crate::search::{BufferMatch, ISearchState, QueryReplaceState, SearchDir};
 use crate::window::SplitDir;
 
 pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
@@ -523,6 +523,10 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
                     return;
                 }
             }
+            if indent_for_tab(ed) {
+                ed.ensure_active_visible();
+                return;
+            }
             let buf = ed.active_buffer_mut();
             if buf.indent_tabs_mode {
                 buf.insert_at_point("\t", false);
@@ -541,7 +545,7 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
             ed.message("Mark set");
         }
         CommandId::MarkSexp => {
-            mark_sexp(ed, count);
+            mark_sexp(ed, raw_count);
         }
         CommandId::ExchangePointAndMark => {
             let buf = ed.active_buffer_mut();
@@ -615,7 +619,11 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
                 return;
             }
             if !matches!(ed.last_command, Some(CommandId::Yank | CommandId::YankPop)) {
-                ed.message("Previous command was not a yank");
+                if ed.kill_ring.is_empty() {
+                    ed.message("Kill ring is empty");
+                    return;
+                }
+                ed.open_minibuffer(MinibufferMode::YankHistory, "Yank from kill-ring: ", "");
                 return;
             }
             let Some(text) = ed.kill_ring.yank_pop().map(str::to_string) else {
@@ -874,15 +882,43 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
             if check_ro(ed) {
                 return;
             }
-            ed.open_minibuffer(MinibufferMode::QueryReplaceSearch, "Query replace: ", "");
+            let region = ed
+                .active_buffer()
+                .active_region()
+                .filter(|&(lo, hi)| hi > lo);
+            if region.is_some() {
+                ed.active_buffer_mut().deactivate_mark();
+            }
+            let init_prompt = if region.is_some() {
+                "Query replace in region: "
+            } else {
+                "Query replace: "
+            };
+            let mut mb =
+                crate::minibuffer::Minibuffer::new(MinibufferMode::QueryReplaceSearch, init_prompt, "");
+            mb.extra = Some(encode_qr_extra(false, region, None));
+            ed.minibuffer = Some(mb);
+            refresh_minibuffer_completions(ed);
         }
         CommandId::QueryReplaceRegexp => {
             if check_ro(ed) {
                 return;
             }
+            let region = ed
+                .active_buffer()
+                .active_region()
+                .filter(|&(lo, hi)| hi > lo);
+            if region.is_some() {
+                ed.active_buffer_mut().deactivate_mark();
+            }
+            let init_prompt = if region.is_some() {
+                "Query replace regexp in region: "
+            } else {
+                "Query replace regexp: "
+            };
             let mut mb =
-                crate::minibuffer::Minibuffer::new(MinibufferMode::QueryReplaceSearch, "Query replace regexp: ", "");
-            mb.extra = Some("regex".to_string());
+                crate::minibuffer::Minibuffer::new(MinibufferMode::QueryReplaceSearch, init_prompt, "");
+            mb.extra = Some(encode_qr_extra(true, region, None));
             ed.minibuffer = Some(mb);
             refresh_minibuffer_completions(ed);
         }
@@ -919,7 +955,8 @@ pub fn execute(ed: &mut Editor, cmd: CommandId, arg: Option<PrefixArg>) {
 
         // --- Control & Macros ---
         CommandId::KeyboardQuit => {
-            ed.message("Quit");
+            ed.handle_quit();
+            return;
         }
         CommandId::UniversalArgument => {
             let next = match arg.or(ed.prefix_arg) {
@@ -1819,27 +1856,188 @@ fn find_sexp_start(buf: &Buffer, from: usize) -> usize {
     }
 }
 
-fn mark_sexp(ed: &mut Editor, count: usize) {
+fn mark_sexp(ed: &mut Editor, raw_count: i64) {
     let buf = ed.active_buffer_mut();
-    let extend = buf.mark_active
-        && buf
-            .active_region()
-            .is_some_and(|(lo, hi)| lo < hi);
-    let origin = buf.point;
-    if !extend {
-        let mut end = origin;
-        for _ in 0..count.max(1) {
-            end = find_sexp_end(buf, end);
+    let len = buf.text.len_chars();
+    let existing_mark = buf.mark.filter(|_| buf.mark_active);
+    if raw_count == 0 {
+        if existing_mark.is_none() {
+            buf.set_mark(buf.point);
         }
-        buf.set_mark(origin);
-        buf.point = end.min(buf.text.len_chars());
-    } else {
-        let mut end = origin;
-        for _ in 0..count.max(1) {
-            end = find_sexp_end(buf, end);
-        }
-        buf.point = end.min(buf.text.len_chars());
+        return;
     }
+    if raw_count < 0 {
+        let n = raw_count.unsigned_abs() as usize;
+        match existing_mark {
+            Some(_mark) => {
+                // Keep mark fixed and move point backward over sexps.
+                let mut target = buf.point.min(len);
+                for _ in 0..n {
+                    target = find_sexp_start(buf, target);
+                }
+                buf.point = target;
+                buf.mark_active = true;
+            }
+            None => {
+                let origin = buf.point.min(len);
+                let mut target = origin;
+                for _ in 0..n {
+                    target = find_sexp_start(buf, target);
+                }
+                buf.set_mark(target);
+                buf.point = origin;
+                buf.mark_active = true;
+            }
+        }
+        ed.message("Mark set");
+        return;
+    }
+    let n = raw_count as usize;
+    match existing_mark {
+        Some(mark) => {
+            // Extend point in the region's direction while keeping mark fixed.
+            if buf.point < mark {
+                let mut target = buf.point.min(len);
+                for _ in 0..n {
+                    target = find_sexp_start(buf, target);
+                }
+                buf.point = target;
+            } else {
+                let mut end = buf.point.min(len);
+                for _ in 0..n {
+                    end = find_sexp_end(buf, end);
+                }
+                buf.point = end.min(len);
+            }
+            buf.mark_active = true;
+        }
+        None => {
+            let origin = buf.point.min(len);
+            let mut end = origin;
+            for _ in 0..n {
+                end = find_sexp_end(buf, end);
+            }
+            buf.set_mark(origin);
+            buf.point = end.min(len);
+            buf.mark_active = true;
+        }
+    }
+    ed.message("Mark set");
+}
+
+fn encode_qr_extra(
+    is_re: bool,
+    region: Option<(usize, usize)>,
+    pattern: Option<&str>,
+) -> String {
+    let prefix = if is_re { "R" } else { "L" };
+    let mode_part = match region {
+        Some((lo, hi)) => format!("{prefix}:{lo}:{hi}"),
+        None => prefix.to_string(),
+    };
+    match pattern {
+        Some(pat) => format!("{mode_part}\0{pat}"),
+        None => mode_part,
+    }
+}
+
+fn decode_qr_extra(extra: &str) -> (bool, Option<(usize, usize)>, Option<String>) {
+    let (mode_part, pat) = match extra.split_once('\0') {
+        Some((m, p)) => (m, Some(p.to_string())),
+        None => (extra, None),
+    };
+    let mut parts = mode_part.splitn(3, ':');
+    let kind = parts.next().unwrap_or("L");
+    let is_re = kind == "R";
+    let lo = parts.next().and_then(|s| s.parse::<usize>().ok());
+    let hi = parts.next().and_then(|s| s.parse::<usize>().ok());
+    let region = match (lo, hi) {
+        (Some(lo), Some(hi)) => Some((lo, hi)),
+        _ => None,
+    };
+    (is_re, region, pat)
+}
+
+fn indent_for_tab(ed: &mut Editor) -> bool {
+    let mode = ed.active_buffer().major_mode;
+    if !mode.auto_indents_on_ret() {
+        return false;
+    }
+    let region = ed
+        .active_buffer()
+        .active_region()
+        .filter(|&(lo, hi)| hi > lo);
+    if let Some((lo, hi)) = region {
+        let lines: Vec<usize> = {
+            let buf = ed.active_buffer();
+            let start_line = buf.text.pos_to_line(lo);
+            let end_line = buf.text.pos_to_line(hi);
+            (start_line..=end_line).collect()
+        };
+        let buf = ed.active_buffer_mut();
+        let tab_width = buf.tab_width.max(1);
+        let indent_tabs_mode = buf.indent_tabs_mode;
+        for line_idx in lines.into_iter().rev() {
+            let (ls, le) = buf.text.line_range(line_idx);
+            let text = buf.text.slice(ls, le);
+            let desired = crate::indent::indentation_for_line(
+                mode,
+                &buf.text,
+                line_idx,
+                tab_width,
+                indent_tabs_mode,
+            );
+            let cur_ws = crate::indent::leading_ws(&text);
+            if cur_ws != desired {
+                let ws_len = cur_ws.chars().count();
+                buf.delete(ls, ls + ws_len);
+                buf.insert(ls, &desired, false);
+            }
+        }
+        buf.deactivate_mark();
+        return true;
+    }
+    let buf = ed.active_buffer_mut();
+    let line_idx = buf.text.pos_to_line(buf.point);
+    let (ls, le) = buf.text.line_range(line_idx);
+    let (_, col) = buf.text.pos_to_line_col(buf.point);
+    let tab_width = buf.tab_width.max(1);
+    let indent_tabs_mode = buf.indent_tabs_mode;
+    let cur_line = buf.text.slice(ls, le);
+    let cur_ws = crate::indent::leading_ws(&cur_line);
+    let ws_len = cur_ws.chars().count();
+    // When point is past the leading indentation (e.g. after code), fall back
+    // to regular tab-stop insertion rather than rewriting the line's indent.
+    if col > ws_len {
+        return false;
+    }
+    let mut desired = crate::indent::indentation_for_line(
+        mode,
+        &buf.text,
+        line_idx,
+        tab_width,
+        indent_tabs_mode,
+    );
+    if desired == cur_ws {
+        // Cycle one indentation level on repeated TAB within leading ws.
+        if indent_tabs_mode {
+            desired.push('\t');
+        } else {
+            desired.push_str(&" ".repeat(tab_width));
+        }
+    }
+    let old_ws_len = ws_len;
+    let new_ws_len = desired.chars().count();
+    buf.delete(ls, ls + ws_len);
+    buf.insert(ls, &desired, false);
+    buf.point = if col <= old_ws_len {
+        ls + new_ws_len
+    } else {
+        let p = buf.point;
+        p.saturating_add(new_ws_len).saturating_sub(old_ws_len)
+    };
+    buf.deactivate_mark();
+    true
 }
 
 enum WordCase {
@@ -2111,7 +2309,7 @@ fn recompute_isearch(ed: &mut Editor, advance: bool) {
             let text = buf.search_text_snapshot();
             isearch
                 .as_mut()
-                .and_then(|is| is.recompute(text, cur_pt, advance))
+                .and_then(|is| is.recompute_incremental(text, cur_pt, advance))
                 .map(|pt| pt.min(len))
         }
     };
@@ -2122,15 +2320,15 @@ fn recompute_isearch(ed: &mut Editor, advance: bool) {
 }
 
 pub fn handle_query_replace_key(ed: &mut Editor, key: KeyStroke) {
-    let Some(qr) = ed.query_replace.clone() else {
+    if ed.query_replace.is_none() {
         return;
-    };
+    }
     if ed.active_buffer().read_only {
         ed.query_replace = None;
         ed.message("Buffer is read-only");
         return;
     }
-    let Some((s, e)) = qr.current else {
+    let Some((s, e)) = ed.query_replace.as_ref().and_then(|q| q.current) else {
         ed.query_replace = None;
         return;
     };
@@ -2139,38 +2337,57 @@ pub fn handle_query_replace_key(ed: &mut Editor, key: KeyStroke) {
     }
     match key.code {
         Key::Char('y') | Key::Char(' ') => {
-            let inserted = apply_qr_once(ed, s, e, &qr);
+            let inserted = apply_qr_once(ed, s, e);
             advance_qr(ed, s + inserted);
         }
         Key::Char('.') => {
-            apply_qr_once(ed, s, e, &qr);
+            apply_qr_once(ed, s, e);
             let count = ed.query_replace.take().map(|q| q.replaced_count).unwrap_or(1);
             ed.message(format!("Replaced {count} occurrence(s)"));
         }
         Key::Char('!') => {
-            let mut total = qr.replaced_count;
+            let total = ed
+                .query_replace
+                .as_ref()
+                .map(|q| q.replaced_count)
+                .unwrap_or(0);
+            let region_hi = ed
+                .query_replace
+                .as_ref()
+                .and_then(|q| q.region.map(|(_, hi)| hi));
             let buf_id = ed.active_buffer_id();
             let old_len = ed.active_buffer().text.len_chars();
             let replacement = {
-                let Editor { buffers, .. } = ed;
+                let Editor {
+                    buffers,
+                    query_replace,
+                    ..
+                } = ed;
                 let Some(buf) = buffers.iter_mut().find(|b| b.id == buf_id) else {
                     return;
                 };
                 let text = buf.search_text_snapshot();
-                qr.replace_all_from(text, s)
+                query_replace
+                    .as_ref()
+                    .and_then(|q| q.replace_all_from(text, s))
             };
-            if let Some((new_suffix, count)) = replacement
+            let total = if let Some((new_suffix, count)) = replacement
                 && count > 0
             {
                 let start = s.min(old_len);
+                let end = region_hi
+                    .map(|hi| hi.min(old_len))
+                    .unwrap_or(old_len);
                 let buf = ed.active_buffer_mut();
                 buf.undo.break_undo_chain();
                 buf.undo.push_boundary();
-                buf.delete(start, old_len);
+                buf.delete(start, end);
                 buf.insert(start, &new_suffix, false);
                 buf.point = start + new_suffix.chars().count();
-                total += count;
-            }
+                total + count
+            } else {
+                total
+            };
             ed.query_replace = None;
             ed.ensure_active_visible();
             ed.message(format!("Replaced {total} occurrence(s)"));
@@ -2191,19 +2408,35 @@ pub fn handle_query_replace_key(ed: &mut Editor, key: KeyStroke) {
     }
 }
 
-fn apply_qr_once(ed: &mut Editor, s: usize, e: usize, qr: &QueryReplaceState) -> usize {
-    let matched = ed.active_buffer().text.slice(s, e);
-    let repl = qr.expand_replacement(&matched);
-    let len = repl.chars().count();
-    let buf = ed.active_buffer_mut();
-    if buf.read_only {
+fn apply_qr_once(ed: &mut Editor, s: usize, e: usize) -> usize {
+    let buf_id = ed.active_buffer_id();
+    let Editor {
+        buffers,
+        query_replace,
+        ..
+    } = ed;
+    let Some(qr) = query_replace.as_ref() else {
+        return 0;
+    };
+    let Some(idx) = buffers.iter().position(|b| b.id == buf_id) else {
+        return 0;
+    };
+    if buffers[idx].read_only {
         return 0;
     }
+    let matched = buffers[idx].text.slice(s, e);
+    let repl = qr.expand_replacement(&matched);
+    let len = repl.chars().count();
+    let delta = len as isize - (e.saturating_sub(s)) as isize;
+    let buf = &mut buffers[idx];
     buf.delete(s, e);
     buf.insert(s, &repl, false);
     buf.point = s + len;
-    if let Some(q) = ed.query_replace.as_mut() {
+    if let Some(q) = query_replace.as_mut() {
         q.replaced_count += 1;
+        if let Some((lo, hi)) = q.region.as_mut() {
+            *hi = (*hi as isize + delta).max(*lo as isize) as usize;
+        }
     }
     len
 }
@@ -2215,10 +2448,16 @@ fn advance_qr(ed: &mut Editor, from: usize) {
         let Some(buf) = buffers.iter_mut().find(|b| b.id == buf_id) else {
             return;
         };
-        let text = buf.search_text_snapshot();
-        query_replace
-            .as_mut()
-            .and_then(|q| q.find_next(text, from))
+        let Some(qr) = query_replace.as_mut() else {
+            return;
+        };
+        match qr.find_next_on_buffer(&buf.text, from) {
+            BufferMatch::Literal(found) => found,
+            BufferMatch::Snapshot => {
+                let text = buf.search_text_snapshot();
+                qr.find_next(text, from)
+            }
+        }
     };
     if let Some((_, e)) = found {
         ed.active_buffer_mut().point = e;
@@ -2269,10 +2508,21 @@ pub fn refresh_minibuffer_completions(ed: &mut Editor) {
             minibuffer::flex_filter(&val, items)
         }
         MinibufferMode::KillBuffer => {
-            let items: Vec<minibuffer::CompletionCandidate> = ed
-                .buffers
-                .iter()
-                .map(|b| minibuffer::CompletionCandidate::same(b.name.clone()))
+            // Prefer the current buffer first so C-x k + RET acts like the
+            // default prompt value.
+            let active_name = ed.active_buffer().name.clone();
+            let mut names: Vec<String> = Vec::with_capacity(ed.buffers.len());
+            if ed.buffers.iter().any(|b| b.name == active_name) {
+                names.push(active_name.clone());
+            }
+            for b in &ed.buffers {
+                if b.name != active_name {
+                    names.push(b.name.clone());
+                }
+            }
+            let items: Vec<minibuffer::CompletionCandidate> = names
+                .into_iter()
+                .map(minibuffer::CompletionCandidate::same)
                 .collect();
             minibuffer::flex_filter(&val, items)
         }
@@ -2325,22 +2575,34 @@ pub fn refresh_minibuffer_completions(ed: &mut Editor) {
                     .collect();
             minibuffer::flex_filter(&val, items)
         }
-        MinibufferMode::YesNoQuit
-        | MinibufferMode::YesNoKillBuffer
-        | MinibufferMode::DiredDeleteConfirm => {
-            let items = vec![
-                minibuffer::CompletionCandidate::same("yes"),
-                minibuffer::CompletionCandidate::same("no"),
-            ];
+        MinibufferMode::YankHistory => {
+            let items: Vec<minibuffer::CompletionCandidate> = ed
+                .kill_ring
+                .all_entries()
+                .into_iter()
+                .map(|entry| {
+                    let display = if entry.contains('\n') {
+                        format!("{}…", entry.lines().next().unwrap_or(""))
+                    } else {
+                        entry.clone()
+                    };
+                    minibuffer::CompletionCandidate {
+                        display,
+                        value: entry,
+                    }
+                })
+                .collect();
             minibuffer::flex_filter(&val, items)
         }
-        MinibufferMode::GotoLine
-        | MinibufferMode::DiredChmod
-        | MinibufferMode::FindFileAtPoint
-        | MinibufferMode::CommentPrefix
+        MinibufferMode::YesNoQuit
+        | MinibufferMode::YesNoKillBuffer
+        | MinibufferMode::DiredDeleteConfirm
         | MinibufferMode::ShellCommand
         | MinibufferMode::AsyncShellCommand
-        | MinibufferMode::FindTag => {
+        | MinibufferMode::FindTag => Vec::new(),
+        MinibufferMode::GotoLine
+        | MinibufferMode::DiredChmod
+        | MinibufferMode::CommentPrefix => {
             let items: Vec<minibuffer::CompletionCandidate> = ed
                 .history
                 .get(mode)
@@ -2539,12 +2801,61 @@ pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
             }
         }
         k if k == KeyStroke::ctrl('y') => {
+            if let Some(clip) = ed.clipboard.paste()
+                && !clip.is_empty()
+                && ed.clipboard_last.as_deref() != Some(clip.as_str())
+            {
+                ed.clipboard_last = Some(clip.clone());
+                ed.kill_ring.push(clip, false, false);
+            }
             if let Some(y) = ed.kill_ring.yank().map(str::to_string)
                 && let Some(m) = ed.minibuffer.as_mut()
             {
                 m.insert_str(&y.replace('\n', " "));
                 dirty = true;
             }
+        }
+        k if k == KeyStroke::ctrl('/') || k == KeyStroke::ctrl('_') => {
+            if let Some(m) = ed.minibuffer.as_mut()
+                && m.undo()
+            {
+                dirty = true;
+            }
+        }
+        k if k == KeyStroke::ctrl('?') => {
+            if let Some(m) = ed.minibuffer.as_mut()
+                && m.redo()
+            {
+                dirty = true;
+            }
+        }
+        k if k == KeyStroke::ctrl(' ') || k == KeyStroke::ctrl('@') => {
+            if let Some(m) = ed.minibuffer.as_mut() {
+                let pt = m.point;
+                m.set_mark(pt);
+            }
+        }
+        k if k == KeyStroke::ctrl('w') => {
+            let killed = ed
+                .minibuffer
+                .as_mut()
+                .and_then(|m| m.kill_region())
+                .unwrap_or_default();
+            if !killed.is_empty() {
+                ed.kill_ring.push(killed, false, false);
+                dirty = true;
+            }
+        }
+        k if k == KeyStroke::meta('w') => {
+            let copied = ed.minibuffer.as_mut().and_then(|m| m.copy_region());
+            if let Some(text) = copied
+                && !text.is_empty()
+            {
+                ed.kill_ring.push(text, false, false);
+            }
+        }
+        k if k == KeyStroke::ctrl('x') => {
+            // Reserved; no-op in minibuffer.
         }
         k if k == KeyStroke::meta('p') || k.code == Key::Up => {
             if let Some(m) = ed.minibuffer.as_mut() {
@@ -2575,6 +2886,45 @@ pub fn handle_minibuffer_key(ed: &mut Editor, key: KeyStroke) {
 }
 
 fn complete_minibuffer(ed: &mut Editor) {
+    if let Some(m) = ed.minibuffer.as_mut()
+        && m.mode.supports_inline_file_completion()
+    {
+        let full = m.value();
+        let point = m.point.min(full.chars().count());
+        let before: String = full.chars().take(point).collect();
+        let token_start = before
+            .char_indices()
+            .rfind(|&(_, ch)| ch.is_whitespace() || matches!(ch, '"' | '\'' | '=' | ':'))
+            .map(|(idx, ch)| before[..idx + ch.len_utf8()].chars().count())
+            .unwrap_or(0);
+        let token: String = before.chars().skip(token_start).collect();
+        let cands = minibuffer::complete_path_fido(&token, &m.base_dir, false, true);
+        if cands.is_empty() {
+            return;
+        }
+        let replacement = if cands.len() == 1 {
+            cands[0].value.clone()
+        } else {
+            // Longest common prefix among candidate values.
+            let mut prefix = cands[0].value.clone();
+            for c in &cands[1..] {
+                let common_len = prefix
+                    .chars()
+                    .zip(c.value.chars())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| a.len_utf8())
+                    .sum();
+                prefix.truncate(common_len);
+            }
+            if prefix.len() > token.len() {
+                prefix
+            } else {
+                cands[0].value.clone()
+            }
+        };
+        m.replace_range(token_start, point, &replacement);
+        return;
+    }
     let selected_val = ed
         .minibuffer
         .as_ref()
@@ -2654,7 +3004,9 @@ fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Op
                 ed.switch_active_window_to_buffer(id);
             } else {
                 let id = ed.alloc_buffer_id();
-                ed.buffers.push(Buffer::new(id, val));
+                let mut buf = Buffer::new(id, val);
+                buf.set_major_mode(crate::modes::detect_mode(Some(Path::new(&val)), ""));
+                ed.buffers.push(buf);
                 ed.switch_active_window_to_buffer(id);
             }
         }
@@ -2720,17 +3072,16 @@ fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Op
             if val.is_empty() {
                 return;
             }
-            let is_re = extra.as_deref() == Some("regex");
+            let (is_re, region, _) = extra
+                .as_deref()
+                .map(decode_qr_extra)
+                .unwrap_or((false, None, None));
             let mut mb = crate::minibuffer::Minibuffer::new(
                 MinibufferMode::QueryReplaceWith,
                 format!("Query replace {val} with: "),
                 "",
             );
-            mb.extra = Some(if is_re {
-                format!("R\0{val}")
-            } else {
-                format!("L\0{val}")
-            });
+            mb.extra = Some(encode_qr_extra(is_re, region, Some(val)));
             ed.minibuffer = Some(mb);
             refresh_minibuffer_completions(ed);
         }
@@ -2740,15 +3091,15 @@ fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Op
                 return;
             }
             let Some(meta) = extra else { return };
-            let (is_re, pat) = if let Some(rest) = meta.strip_prefix("R\0") {
-                (true, rest.to_string())
-            } else if let Some(rest) = meta.strip_prefix("L\0") {
-                (false, rest.to_string())
-            } else {
-                (false, meta)
+            let (is_re, region, pat) = decode_qr_extra(&meta);
+            let pat = pat.unwrap_or_default();
+            let pt = match region {
+                Some((lo, _)) => lo,
+                None => ed.active_buffer().point,
             };
-            let pt = ed.active_buffer().point;
-            ed.query_replace = Some(QueryReplaceState::new(is_re, pat, val.to_string()));
+            ed.query_replace = Some(
+                QueryReplaceState::new(is_re, pat, val.to_string()).with_region(region),
+            );
             advance_qr(ed, pt);
         }
         MinibufferMode::DiredDir => {
@@ -2957,6 +3308,26 @@ fn submit_minibuffer(ed: &mut Editor, mode: MinibufferMode, val: &str, extra: Op
             if let Err(e) = ed.open_file(&path) {
                 ed.message(e);
             }
+        }
+        MinibufferMode::YankHistory => {
+            if check_ro(ed) {
+                return;
+            }
+            let text = if val.is_empty() {
+                ed.kill_ring.current().unwrap_or_default().to_string()
+            } else {
+                val.to_string()
+            };
+            if text.is_empty() {
+                return;
+            }
+            let buf = ed.active_buffer_mut();
+            let start = buf.point;
+            buf.insert_at_point(&text, false);
+            buf.set_mark(start);
+            buf.deactivate_mark();
+            ed.last_command = Some(CommandId::Yank);
+            ed.ensure_active_visible();
         }
     }
 }
@@ -3724,6 +4095,9 @@ fn join_lines_in_region(buf: &mut Buffer, lo: usize, hi: usize) -> Option<usize>
 }
 
 fn join_line(ed: &mut Editor) {
+    if check_ro(ed) {
+        return;
+    }
     if let Some((lo, hi)) = ed.active_buffer().active_region().filter(|(l, h)| l < h) {
         let new_point = {
             let buf = ed.active_buffer_mut();
@@ -4084,9 +4458,9 @@ pub fn poll_compilation(ed: &mut Editor) -> bool {
                     comp.ansi_state = comp.ansi_parser.style();
                     parsed
                 }
-                None => (l.clone(), Vec::new()),
+                None => (l, Vec::new()),
             };
-            let buf_line = append_compilation_line(ed, &format!("{clean}\n"));
+            let buf_line = append_compilation_line(ed, &clean);
             if !spans.is_empty()
                 && let Some(comp) = ed.compilation.as_mut()
             {
@@ -4153,7 +4527,7 @@ pub fn poll_compilation(ed: &mut Editor) -> bool {
             comp.running = false;
             comp.proc = None;
         }
-        append_compilation_line(ed, &format!("\nCompilation exited abnormally: {err}\n"));
+        append_compilation_line(ed, &format!("\nCompilation exited abnormally: {err}"));
         ed.message(format!("Compilation failed: {err}"));
         changed = true;
     }
@@ -4171,22 +4545,18 @@ fn append_compilation_line(ed: &mut Editor, text: &str) -> usize {
     let Some(buf) = ed.buffers.iter_mut().find(|b| b.name == buf_name) else {
         return 0;
     };
-    let was_ro = buf.read_only;
-    buf.read_only = false;
     let end = buf.text.len_chars();
     let needs_separator = !text.is_empty() && end > 0 && buf.text.char_before(end) != Some('\n');
     let separator_len = usize::from(needs_separator);
     if needs_separator {
-        buf.text.insert(end, "\n");
+        buf.append_unrecorded("\n");
     }
     let line_start = end + separator_len;
     if !text.is_empty() {
-        buf.text.insert(line_start, text);
+        buf.append_unrecorded(text);
     }
     let line_idx = buf.text.pos_to_line(line_start);
-    buf.clear_syntax_cache();
     buf.modified = false;
-    buf.read_only = was_ro;
     line_idx
 }
 
@@ -4242,6 +4612,10 @@ fn move_to_compilation_error_in_buffer(ed: &mut Editor, delta: isize) {
 }
 
 fn visit_compilation_error(ed: &mut Editor, err: &crate::compile::CompilationError) {
+    if !err.file.exists() {
+        ed.message(format!("File not found: {}", err.file.display()));
+        return;
+    }
     let mut ids = Vec::new();
     ed.windows.collect_ids(&mut ids);
     if ids.len() > 1 && ed.active_buffer().major_mode == ModeId::Compilation {

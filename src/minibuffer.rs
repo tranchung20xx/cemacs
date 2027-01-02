@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::buffer::undo::{PreEditState, UndoEdit, UndoLog};
 use crate::buffer::TextBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +39,7 @@ pub enum MinibufferMode {
     VisitTagsTable,
     FindTag,
     SelectTag,
+    YankHistory,
 }
 
 impl MinibufferMode {
@@ -72,6 +74,7 @@ impl MinibufferMode {
         MinibufferMode::VisitTagsTable,
         MinibufferMode::FindTag,
         MinibufferMode::SelectTag,
+        MinibufferMode::YankHistory,
     ];
 
     /// Stable identifier used when persisting minibuffer history.
@@ -107,6 +110,7 @@ impl MinibufferMode {
             MinibufferMode::VisitTagsTable => "visit-tags-table",
             MinibufferMode::FindTag => "find-tag",
             MinibufferMode::SelectTag => "select-tag",
+            MinibufferMode::YankHistory => "yank-history",
         }
     }
 
@@ -118,6 +122,7 @@ impl MinibufferMode {
         matches!(
             self,
             MinibufferMode::FindFile
+                | MinibufferMode::FindFileAtPoint
                 | MinibufferMode::WriteFile
                 | MinibufferMode::InsertFile
                 | MinibufferMode::DiredDir
@@ -134,6 +139,8 @@ impl MinibufferMode {
         matches!(
             self,
             MinibufferMode::FindFile
+                | MinibufferMode::FindFileAtPoint
+                | MinibufferMode::VisitTagsTable
                 | MinibufferMode::DiredDir
                 | MinibufferMode::DiredRename
                 | MinibufferMode::DiredCopy
@@ -144,11 +151,23 @@ impl MinibufferMode {
         matches!(
             self,
             MinibufferMode::FindFile
+                | MinibufferMode::FindFileAtPoint
                 | MinibufferMode::WriteFile
                 | MinibufferMode::InsertFile
+                | MinibufferMode::VisitTagsTable
                 | MinibufferMode::DiredCreateDir
                 | MinibufferMode::DiredRename
                 | MinibufferMode::DiredCopy
+        )
+    }
+
+    pub fn supports_inline_file_completion(self) -> bool {
+        matches!(
+            self,
+            MinibufferMode::ShellCommand
+                | MinibufferMode::AsyncShellCommand
+                | MinibufferMode::CompileCommand
+                | MinibufferMode::GrepFind
         )
     }
 
@@ -161,7 +180,6 @@ impl MinibufferMode {
                 | MinibufferMode::QueryReplaceWith
                 | MinibufferMode::CompileCommand
                 | MinibufferMode::GrepFind
-                | MinibufferMode::FindFileAtPoint
                 | MinibufferMode::CommentPrefix
                 | MinibufferMode::ShellCommand
                 | MinibufferMode::AsyncShellCommand
@@ -170,11 +188,21 @@ impl MinibufferMode {
     }
 
     /// Whether the bottom row should render inline fido completion candidates.
-    /// Query-replace prompts only navigate history with `M-n`/`M-p`.
+    /// Shell, query-replace, confirmation, and find-tag prompts only navigate
+    /// history with `M-n`/`M-p`.
     pub fn shows_inline_completions(self) -> bool {
         !matches!(
             self,
-            MinibufferMode::QueryReplaceSearch | MinibufferMode::QueryReplaceWith
+            MinibufferMode::QueryReplaceSearch
+                | MinibufferMode::QueryReplaceWith
+                | MinibufferMode::CompileCommand
+                | MinibufferMode::GrepFind
+                | MinibufferMode::ShellCommand
+                | MinibufferMode::AsyncShellCommand
+                | MinibufferMode::YesNoQuit
+                | MinibufferMode::YesNoKillBuffer
+                | MinibufferMode::DiredDeleteConfirm
+                | MinibufferMode::FindTag
         )
     }
 
@@ -199,6 +227,7 @@ impl MinibufferMode {
                 | MinibufferMode::FdFind
                 | MinibufferMode::VisitTagsTable
                 | MinibufferMode::SelectTag
+                | MinibufferMode::YankHistory
         )
     }
 }
@@ -238,6 +267,10 @@ pub struct Minibuffer {
     pub prompt: String,
     pub input: TextBuffer,
     pub point: usize,
+    pub mark: Option<usize>,
+    pub mark_active: bool,
+    pub undo: UndoLog,
+    state_id: u64,
     pub history_idx: Option<usize>,
     pub saved_input: String,
     pub candidates: Vec<CompletionCandidate>,
@@ -252,13 +285,17 @@ pub struct Minibuffer {
 
 impl Minibuffer {
     pub fn new(mode: MinibufferMode, prompt: impl Into<String>, initial: &str) -> Self {
-        let input = TextBuffer::from_str(initial);
+        let input = TextBuffer::from(initial);
         let point = input.len_chars();
         Self {
             mode,
             prompt: prompt.into(),
             input,
             point,
+            mark: None,
+            mark_active: false,
+            undo: UndoLog::new(),
+            state_id: 0,
             history_idx: None,
             saved_input: String::new(),
             candidates: Vec::new(),
@@ -269,13 +306,170 @@ impl Minibuffer {
         }
     }
 
+    fn pre_edit(&self) -> PreEditState {
+        PreEditState {
+            point: self.point,
+            mark: self.mark,
+            mark_active: self.mark_active,
+            state: self.state_id,
+        }
+    }
+
+    fn bump_state(&mut self) -> u64 {
+        self.state_id = self.state_id.wrapping_add(1);
+        self.state_id
+    }
+
+    fn shift_mark_on_insert(mark: &mut Option<usize>, pos: usize, len: usize) {
+        if let Some(m) = mark.as_mut()
+            && *m >= pos
+        {
+            *m += len;
+        }
+    }
+
+    fn shift_mark_on_delete(mark: &mut Option<usize>, pos: usize, end: usize) {
+        if let Some(m) = mark.as_mut() {
+            if *m >= end {
+                *m -= end - pos;
+            } else if *m > pos {
+                *m = pos;
+            }
+        }
+    }
+
+    pub fn set_mark(&mut self, pos: usize) {
+        self.mark = Some(pos.min(self.input.len_chars()));
+        self.mark_active = true;
+    }
+
+    pub fn deactivate_mark(&mut self) {
+        self.mark_active = false;
+    }
+
+    pub fn active_region(&self) -> Option<(usize, usize)> {
+        if !self.mark_active {
+            return None;
+        }
+        let m = self.mark?.min(self.input.len_chars());
+        let p = self.point.min(self.input.len_chars());
+        Some(if p <= m { (p, m) } else { (m, p) })
+    }
+
+    pub fn kill_region(&mut self) -> Option<String> {
+        let (lo, hi) = self.active_region()?;
+        if lo == hi {
+            self.deactivate_mark();
+            return Some(String::new());
+        }
+        let text = self.delete_range(lo, hi);
+        self.point = lo;
+        self.deactivate_mark();
+        Some(text)
+    }
+
+    pub fn copy_region(&mut self) -> Option<String> {
+        let (lo, hi) = self.active_region()?;
+        let text = self.input.slice(lo, hi);
+        self.deactivate_mark();
+        Some(text)
+    }
+
+    pub fn delete_range(&mut self, start: usize, end: usize) -> String {
+        let len = self.input.len_chars();
+        let lo = start.min(len);
+        let hi = end.min(len).max(lo);
+        if lo == hi {
+            return String::new();
+        }
+        let pre = self.pre_edit();
+        let removed = self.input.delete(lo, hi);
+        let new_state = self.bump_state();
+        self.undo.push_boundary();
+        self.undo.record_delete(lo, &removed, pre, new_state);
+        Self::shift_mark_on_delete(&mut self.mark, lo, hi);
+        removed
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let mut mark = self.mark;
+        let Some((pt, restored_mark, mark_active, state)) = self.undo.undo(
+            &mut self.input,
+            self.point,
+            self.mark,
+            self.mark_active,
+            &mut |edit| match edit {
+                UndoEdit::Insert { pos, len } => Self::shift_mark_on_insert(&mut mark, pos, len),
+                UndoEdit::Delete { pos, len } => {
+                    Self::shift_mark_on_delete(&mut mark, pos, pos + len)
+                }
+            },
+        ) else {
+            return false;
+        };
+        let len = self.input.len_chars();
+        self.point = pt.min(len);
+        self.mark = restored_mark.map(|m| m.min(len));
+        self.mark_active = mark_active;
+        self.state_id = state;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let mut mark = self.mark;
+        let Some((pt, restored_mark, mark_active, state)) = self.undo.redo(
+            &mut self.input,
+            self.point,
+            self.mark,
+            self.mark_active,
+            &mut |edit| match edit {
+                UndoEdit::Insert { pos, len } => Self::shift_mark_on_insert(&mut mark, pos, len),
+                UndoEdit::Delete { pos, len } => {
+                    Self::shift_mark_on_delete(&mut mark, pos, pos + len)
+                }
+            },
+        ) else {
+            return false;
+        };
+        let len = self.input.len_chars();
+        self.point = pt.min(len);
+        self.mark = restored_mark.map(|m| m.min(len));
+        self.mark_active = mark_active;
+        self.state_id = state;
+        true
+    }
+
     pub fn value(&self) -> String {
         self.input.to_string()
     }
 
     pub fn set_value(&mut self, val: &str) {
-        self.input = TextBuffer::from_str(val);
+        let old_len = self.input.len_chars();
+        let pre = self.pre_edit();
+        let old = if old_len > 0 {
+            self.input.delete(0, old_len)
+        } else {
+            String::new()
+        };
+        self.undo.push_boundary();
+        if !old.is_empty() {
+            let st = self.bump_state();
+            self.undo.record_delete(0, &old, pre, st);
+        }
+        if !val.is_empty() {
+            let pre_ins = PreEditState {
+                point: 0,
+                mark: None,
+                mark_active: false,
+                state: self.state_id,
+            };
+            self.input.insert(0, val);
+            let st = self.bump_state();
+            self.undo.record_insert(0, val, pre_ins, st, false);
+        }
         self.point = self.input.len_chars();
+        self.mark = None;
+        self.mark_active = false;
     }
 
     pub fn set_candidates(&mut self, cands: Vec<CompletionCandidate>) {
@@ -296,30 +490,62 @@ impl Minibuffer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        self.input.insert(self.point, s);
-        self.point += s.chars().count();
+        if s.is_empty() {
+            return;
+        }
+        let pre = self.pre_edit();
+        let pos = self.point;
+        let len = s.chars().count();
+        self.input.insert(pos, s);
+        let new_state = self.bump_state();
+        self.undo.record_insert(pos, s, pre, new_state, len == 1);
+        Self::shift_mark_on_insert(&mut self.mark, pos, len);
+        self.point += len;
+    }
+
+    pub fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let len = self.input.len_chars();
+        let lo = start.min(len);
+        let hi = end.min(len).max(lo);
+        self.undo.push_boundary();
+        if hi > lo {
+            let pre = self.pre_edit();
+            let removed = self.input.delete(lo, hi);
+            let st = self.bump_state();
+            self.undo.record_delete(lo, &removed, pre, st);
+            Self::shift_mark_on_delete(&mut self.mark, lo, hi);
+        }
+        if !replacement.is_empty() {
+            let pre = self.pre_edit();
+            let rlen = replacement.chars().count();
+            self.input.insert(lo, replacement);
+            let st = self.bump_state();
+            self.undo.record_insert(lo, replacement, pre, st, false);
+            Self::shift_mark_on_insert(&mut self.mark, lo, rlen);
+            self.point = lo + rlen;
+        } else {
+            self.point = lo;
+        }
     }
 
     pub fn delete_backward(&mut self) {
         if self.point > 0 {
             let prev = self.point - 1;
-            self.input.delete(prev, self.point);
+            self.delete_range(prev, self.point);
             self.point = prev;
         }
     }
 
     pub fn delete_forward(&mut self) {
         if self.point < self.input.len_chars() {
-            self.input.delete(self.point, self.point + 1);
+            self.delete_range(self.point, self.point + 1);
         }
     }
 
     pub fn kill_to_end(&mut self) -> String {
         let len = self.input.len_chars();
         if self.point < len {
-            let killed = self.input.slice(self.point, len);
-            self.input.delete(self.point, len);
-            killed
+            self.delete_range(self.point, len)
         } else {
             String::new()
         }
@@ -345,8 +571,7 @@ impl Minibuffer {
         let start = self.point;
         let end = crate::buffer::word_end(&self.input, start);
         if end > start {
-            let killed = self.input.slice(start, end);
-            self.input.delete(start, end);
+            let killed = self.delete_range(start, end);
             self.point = start;
             killed
         } else {
@@ -389,7 +614,7 @@ impl Minibuffer {
         let trimmed = before.strip_suffix('/').unwrap_or(&before);
         if let Some(slash) = trimmed.rfind('/') {
             let new_end = trimmed[..slash + 1].chars().count();
-            self.input.delete(new_end, self.point);
+            self.delete_range(new_end, self.point);
             self.point = new_end;
             true
         } else {
@@ -401,8 +626,7 @@ impl Minibuffer {
         let end = self.point;
         let start = crate::buffer::word_start(&self.input, end);
         if start < end {
-            let killed = self.input.slice(start, end);
-            self.input.delete(start, end);
+            let killed = self.delete_range(start, end);
             self.point = start;
             killed
         } else {
@@ -735,8 +959,10 @@ pub fn flex_filter(query: &str, items: Vec<CompletionCandidate>) -> Vec<Completi
             score.map(|s| (s, idx, cand))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, _, c)| c).collect()
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::with_capacity(scored.len());
+    out.extend(scored.into_iter().map(|(_, _, c)| c));
+    out
 }
 
 pub fn complete_path_fido(
@@ -745,7 +971,12 @@ pub fn complete_path_fido(
     include_current: bool,
     show_hidden: bool,
 ) -> Vec<CompletionCandidate> {
-    let expanded = expand_tilde(input);
+    let expanded = if input == "~" {
+        let home = expand_tilde("~");
+        format!("{}/", home.trim_end_matches('/'))
+    } else {
+        expand_tilde(input)
+    };
     let (dir, query) = if expanded.is_empty() {
         (PathBuf::from("."), String::new())
     } else if expanded.ends_with('/') {
@@ -773,16 +1004,40 @@ pub fn complete_path_fido(
         return Vec::new();
     };
 
+    let tilde_prefix = if input == "~" {
+        Some("~/".to_string())
+    } else if input.starts_with("~/") {
+        if input.ends_with('/') {
+            Some(input.to_string())
+        } else {
+            input
+                .rfind('/')
+                .map(|slash| input[..=slash].to_string())
+        }
+    } else {
+        None
+    };
+    let bare_names = dir == Path::new(".") && !expanded.starts_with("./");
+    let value_prefix = if let Some(prefix) = tilde_prefix {
+        prefix
+    } else if bare_names {
+        String::new()
+    } else {
+        let base = dir.to_string_lossy();
+        if base.ends_with('/') {
+            base.into_owned()
+        } else {
+            format!("{base}/")
+        }
+    };
     let make_value = |display: &str| {
-        if dir == Path::new(".") && !expanded.starts_with("./") {
+        if bare_names {
             display.to_string()
         } else {
-            let base = dir.to_string_lossy();
-            if base.ends_with('/') {
-                format!("{base}{display}")
-            } else {
-                format!("{base}/{display}")
-            }
+            let mut value = String::with_capacity(value_prefix.len() + display.len());
+            value.push_str(&value_prefix);
+            value.push_str(display);
+            value
         }
     };
 
@@ -802,17 +1057,48 @@ pub fn complete_path_fido(
             continue;
         }
         // Follow symlinks so a link to a directory is offered with a trailing
-        // slash and can be descended into.
-        let is_dir = std::fs::metadata(entry.path())
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        let suffix = if is_dir { "/" } else { "" };
-        let display = format!("{name}{suffix}");
+        // slash and can be descended into. Avoid an extra stat for ordinary
+        // entries by using the directory entry's file type first.
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => std::fs::metadata(entry.path())
+                .map(|m| m.is_dir())
+                .unwrap_or(false),
+            Ok(ft) => ft.is_dir(),
+            Err(_) => std::fs::metadata(entry.path())
+                .map(|m| m.is_dir())
+                .unwrap_or(false),
+        };
+        let mut display = name;
+        if is_dir {
+            display.push('/');
+        }
         let value = make_value(&display);
         items.push(CompletionCandidate { display, value });
     }
-    items.sort_by_cached_key(|a| a.display.to_lowercase());
+    items.sort_by(|a, b| cmp_path_display(&a.display, &b.display));
     flex_filter(&query, items)
+}
+
+fn cmp_path_display(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let mut ai = a.bytes().map(|b| b.to_ascii_lowercase());
+        let mut bi = b.bytes().map(|b| b.to_ascii_lowercase());
+        loop {
+            match (ai.next(), bi.next()) {
+                (Some(x), Some(y)) => {
+                    let ord = x.cmp(&y);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                (None, None) => return std::cmp::Ordering::Equal,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+            }
+        }
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
 }
 
 /// Expand `~` and resolve a possibly-relative path against `base_dir`.

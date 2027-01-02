@@ -242,23 +242,23 @@ impl UndoLog {
 
     fn apply_inverse(
         group: &ChangeGroup,
-        gap: &mut TextBuffer,
+        text: &mut TextBuffer,
         on_edit: &mut dyn FnMut(UndoEdit),
     ) {
         for op in group.ops.iter().rev() {
             match op.kind {
                 EditKind::Insert => {
-                    let pos = op.pos.min(gap.len_chars());
-                    let end = (pos + op.text.chars().count()).min(gap.len_chars());
-                    gap.delete(pos, end);
+                    let pos = op.pos.min(text.len_chars());
+                    let end = (pos + op.text.chars().count()).min(text.len_chars());
+                    text.delete(pos, end);
                     on_edit(UndoEdit::Delete {
                         pos,
                         len: end - pos,
                     });
                 }
                 EditKind::Delete => {
-                    let pos = op.pos.min(gap.len_chars());
-                    gap.insert(pos, &op.text);
+                    let pos = op.pos.min(text.len_chars());
+                    text.insert(pos, &op.text);
                     on_edit(UndoEdit::Insert {
                         pos,
                         len: op.text.chars().count(),
@@ -270,23 +270,23 @@ impl UndoLog {
 
     fn apply_forward(
         group: &ChangeGroup,
-        gap: &mut TextBuffer,
+        text: &mut TextBuffer,
         on_edit: &mut dyn FnMut(UndoEdit),
     ) {
         for op in &group.ops {
             match op.kind {
                 EditKind::Insert => {
-                    let pos = op.pos.min(gap.len_chars());
-                    gap.insert(pos, &op.text);
+                    let pos = op.pos.min(text.len_chars());
+                    text.insert(pos, &op.text);
                     on_edit(UndoEdit::Insert {
                         pos,
                         len: op.text.chars().count(),
                     });
                 }
                 EditKind::Delete => {
-                    let pos = op.pos.min(gap.len_chars());
-                    let end = (pos + op.text.chars().count()).min(gap.len_chars());
-                    gap.delete(pos, end);
+                    let pos = op.pos.min(text.len_chars());
+                    let end = (pos + op.text.chars().count()).min(text.len_chars());
+                    text.delete(pos, end);
                     on_edit(UndoEdit::Delete {
                         pos,
                         len: end - pos,
@@ -296,11 +296,11 @@ impl UndoLog {
         }
     }
 
-    /// Perform one undo step against `gap`, returning the restored point.
+    /// Perform one undo step against `text`, returning the restored point.
     /// Returns `None` if there is nothing further to undo.
     pub fn undo(
         &mut self,
-        gap: &mut TextBuffer,
+        text: &mut TextBuffer,
         current_point: usize,
         current_mark: Option<usize>,
         current_mark_active: bool,
@@ -312,7 +312,7 @@ impl UndoLog {
             self.last_insert_end = None;
             if self.after_undo_break && !self.redo_stack.is_empty() {
                 return self.redo(
-                    gap,
+                    text,
                     current_point,
                     current_mark,
                     current_mark_active,
@@ -325,27 +325,27 @@ impl UndoLog {
 
         let mut group = self.undo_stack.pop()?;
         let restore_point = group.point;
-        let restore_mark = group.mark.map(|m| m.min(gap.len_chars()));
+        let restore_mark = group.mark.map(|m| m.min(text.len_chars()));
         let restore_mark_active = group.mark_active;
         let restore_state = group.before_state;
         group.point = current_point;
-        group.mark = current_mark.map(|m| m.min(gap.len_chars()));
+        group.mark = current_mark.map(|m| m.min(text.len_chars()));
         group.mark_active = current_mark_active;
-        Self::apply_inverse(&group, gap, on_edit);
+        Self::apply_inverse(&group, text, on_edit);
         self.redo_stack.push(group);
         Some((
-            restore_point.min(gap.len_chars()),
+            restore_point.min(text.len_chars()),
             restore_mark,
             restore_mark_active,
             restore_state,
         ))
     }
 
-    /// Perform one redo step against `gap`, returning the restored point.
+    /// Perform one redo step against `text`, returning the restored point.
     /// Returns `None` if there is nothing to redo.
     pub fn redo(
         &mut self,
-        gap: &mut TextBuffer,
+        text: &mut TextBuffer,
         current_point: usize,
         current_mark: Option<usize>,
         current_mark_active: bool,
@@ -355,16 +355,16 @@ impl UndoLog {
         self.after_undo_break = false;
         let mut group = self.redo_stack.pop()?;
         let restore_point = group.point;
-        let restore_mark = group.mark.map(|m| m.min(gap.len_chars()));
+        let restore_mark = group.mark.map(|m| m.min(text.len_chars()));
         let restore_mark_active = group.mark_active;
         let restore_state = group.after_state;
         group.point = current_point;
-        group.mark = current_mark.map(|m| m.min(gap.len_chars()));
+        group.mark = current_mark.map(|m| m.min(text.len_chars()));
         group.mark_active = current_mark_active;
-        Self::apply_forward(&group, gap, on_edit);
+        Self::apply_forward(&group, text, on_edit);
         self.undo_stack.push(group);
         Some((
-            restore_point.min(gap.len_chars()),
+            restore_point.min(text.len_chars()),
             restore_mark,
             restore_mark_active,
             restore_state,

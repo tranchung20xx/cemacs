@@ -176,3 +176,25 @@ fn long_unknown_sequences_are_chunked_into_multiple_raw_keys() {
     }
     assert_eq!(joined, seq);
 }
+
+#[test]
+fn incomplete_utf8_is_preserved_when_flushed_on_timeout() {
+    let rec = KeyRecognizer::default();
+    let mut dec = KeyDecoder::new();
+    dec.feed(b"a\xc3");
+    assert_eq!(keys(rec.recognize_all(dec.drain())), vec![KeyStroke::char('a')]);
+    assert!(dec.has_pending());
+    let flushed = keys(rec.recognize_all(dec.flush_timeout()));
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(raw_bytes(flushed[0]), vec![0xc3]);
+    assert!(!dec.has_pending());
+
+    // ESC followed by an incomplete UTF-8 sequence is flushed byte-for-byte
+    // rather than dropping the trailing lead byte.
+    let mut dec = KeyDecoder::new();
+    dec.feed(b"\x1b\xc3");
+    assert!(dec.drain().is_empty());
+    let flushed = keys(rec.recognize_all(dec.flush_timeout()));
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(raw_bytes(flushed[0]), vec![0x1b, 0xc3]);
+}

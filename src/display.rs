@@ -351,29 +351,6 @@ fn draw_cell(
     }
 }
 
-fn write_marker(
-    buf: &mut ScreenBuf,
-    x: u16,
-    y: u16,
-    ch: char,
-    fg: Color,
-    bg: Color,
-) {
-    buf.set(
-        x,
-        y,
-        Cell {
-            ch,
-            width: 1,
-            fg,
-            bg,
-            bold: false,
-            reverse: false,
-            underline: false,
-        },
-    );
-}
-
 #[derive(Clone, Copy)]
 struct CompileLineStyle {
     kind: ErrorKind,
@@ -424,6 +401,7 @@ pub struct Renderer {
     pub theme: Theme,
     line_scratch: String,
     gutter_scratch: String,
+    bottom_scratch: String,
     row_spans: Vec<RowSpan>,
     win_ids: Vec<WindowId>,
 }
@@ -436,6 +414,7 @@ impl Renderer {
             theme,
             line_scratch: String::new(),
             gutter_scratch: String::new(),
+            bottom_scratch: String::new(),
             row_spans: Vec::new(),
             win_ids: Vec::new(),
         }
@@ -569,11 +548,6 @@ impl Renderer {
         let query_replace = query_replace.as_ref();
         let compilation = compilation.as_ref();
 
-        let isearch_matches: &[(usize, usize)] = if is_active {
-            isearch.map(|s| s.matches.as_slice()).unwrap_or(&[])
-        } else {
-            &[]
-        };
         let isearch_cur: Option<(usize, usize)> = if is_active {
             isearch.and_then(|s| s.current_match())
         } else {
@@ -592,6 +566,19 @@ impl Renderer {
         let total_lines = buf.text.line_count();
         let top = buf.pin(win.top_pin).min(buf.text.len_chars());
         let top_line = buf.text.pos_to_line(top);
+        let visible_matches = if is_active && isearch.is_some() {
+            let last_visible = top_line
+                .saturating_add(text_h)
+                .min(total_lines.saturating_sub(1));
+            let view_start = buf.text.line_start(top_line);
+            let view_end = buf.text.line_range_with_nl(last_visible).1;
+            isearch
+                .map(|s| s.matches_in_range(&buf.text, view_start, view_end))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let isearch_matches: &[(usize, usize)] = visible_matches.as_slice();
         let point = if is_active {
             buf.point
         } else {
@@ -774,7 +761,7 @@ impl Renderer {
             } else {
                 0
             };
-            for row_idx in start_row_idx..row_spans.len() {
+            for (row_idx, span) in row_spans.iter().enumerate().skip(start_row_idx) {
                 if row >= text_h {
                     break;
                 }
@@ -808,7 +795,7 @@ impl Renderer {
                 }
 
                 if content_w > 0 {
-                    let span = row_spans[row_idx];
+                    let span = *span;
                     let mut col: u16 = 0;
                     let mut span_idx = spans.partition_point(|s| s.end <= span.start);
                     let mut ansi_idx = ansi_spans.partition_point(|s| s.end <= span.start);
@@ -1037,28 +1024,6 @@ impl Renderer {
                         );
                     }
 
-                    // Continuation / truncation markers on the last column.
-                    if truncate {
-                        if col > content_w {
-                            write_marker(
-                                &mut self.buf,
-                                content_x + content_w - 1,
-                                screen_y,
-                                '$',
-                                theme.border_fg,
-                                theme.bg,
-                            );
-                        }
-                    } else if row_idx + 1 < row_spans.len() {
-                        write_marker(
-                            &mut self.buf,
-                            content_x + content_w - 1,
-                            screen_y,
-                            '\\',
-                            theme.border_fg,
-                            theme.bg,
-                        );
-                    }
                 }
                 row += 1;
             }
@@ -1132,29 +1097,47 @@ impl Renderer {
         Some(cursor_pos)
     }
 
-    fn fit_popup_text(text: &str, max_width: usize) -> String {
+    /// Draw `text` clipped to `max_width` columns, appending an ellipsis when
+    /// it does not fit. Avoids allocating a fitted copy per popup row.
+    fn put_popup_text(
+        &mut self,
+        x: u16,
+        y: u16,
+        max_width: usize,
+        text: &str,
+        style: Style,
+    ) {
         if max_width == 0 {
-            return String::new();
+            return;
         }
         let total: usize = text
             .chars()
             .map(|c| UnicodeWidthChar::width(c).unwrap_or(1))
             .sum();
         if total <= max_width {
-            return text.to_string();
+            self.buf.put_str(x, y, max_width as u16, text, style);
+            return;
         }
-        let mut out = String::new();
         let mut used = 0usize;
-        for ch in text.chars() {
+        let mut cut = 0usize;
+        for (idx, ch) in text.char_indices() {
             let w = UnicodeWidthChar::width(ch).unwrap_or(1);
             if used + w >= max_width {
                 break;
             }
-            out.push(ch);
             used += w;
+            cut = idx + ch.len_utf8();
         }
-        out.push('…');
-        out
+        self.buf.put_str(x, y, max_width as u16, &text[..cut], style);
+        if used < max_width {
+            self.buf.put_str(
+                x + used as u16,
+                y,
+                (max_width - used) as u16,
+                "…",
+                style,
+            );
+        }
     }
 
     fn render_completion_popup(&mut self, editor: &Editor, cursor_pos: (u16, u16)) {
@@ -1223,23 +1206,21 @@ impl Renderer {
         // Fill the whole popup box so underlying buffer text cannot show
         // through; then draw the border and rows.
         for row in 0..box_h as u16 {
-            self.buf.put_str(
-                x,
-                y + row,
-                box_w,
-                &" ".repeat(box_w as usize),
-                Style::plain(fg, bg),
-            );
+            self.buf
+                .fill_row_char(x, y + row, box_w, ' ', Style::plain(fg, bg));
         }
-        let top = "_".repeat(box_w as usize);
-        let bottom = "‾".repeat(box_w as usize);
-        self.buf
-            .put_str(x, y, box_w, &top, Style::plain(border_fg, bg));
-        self.buf.put_str(
+        self.buf.fill_row_char(
+            x,
+            y,
+            box_w,
+            '_',
+            Style::plain(border_fg, bg),
+        );
+        self.buf.fill_row_char(
             x,
             y + box_h as u16 - 1,
             box_w,
-            &bottom,
+            '‾',
             Style::plain(border_fg, bg),
         );
 
@@ -1251,25 +1232,19 @@ impl Renderer {
             };
             let selected = idx == popup.selected_idx;
             let row_bg = if selected { theme.region_bg } else { bg };
-            self.buf.put_str(
-                x,
-                row_y,
-                box_w,
-                &" ".repeat(box_w as usize),
-                Style::plain(fg, row_bg),
-            );
+            self.buf
+                .fill_row_char(x, row_y, box_w, ' ', Style::plain(fg, row_bg));
             self.buf
                 .put_str(x, row_y, 1, "|", Style::plain(border_fg, bg));
             if box_w >= 2 {
                 self.buf
                     .put_str(x + box_w - 1, row_y, 1, "|", Style::plain(border_fg, bg));
             }
-            let shown = Self::fit_popup_text(&cand.display, inner_w);
-            self.buf.put_str(
+            self.put_popup_text(
                 x + 1,
                 row_y,
-                inner_w as u16,
-                &shown,
+                inner_w,
+                &cand.display,
                 Style {
                     bold: selected,
                     ..Style::plain(fg, row_bg)
@@ -1282,22 +1257,28 @@ impl Renderer {
         let y = editor.term_height.saturating_sub(1);
         let w = editor.term_width;
         let theme = self.theme;
+        let mut scratch = std::mem::take(&mut self.bottom_scratch);
 
         if let Some(mini) = &editor.minibuffer {
-            let input_str = mini.value();
-            let full = format!("{}{}", mini.prompt, input_str);
+            scratch.clear();
+            scratch.push_str(&mini.prompt);
+            for chunk in mini.input.chunks() {
+                scratch.push_str(chunk);
+            }
             let prompt_w = mini
                 .prompt
                 .chars()
                 .map(|c| c.width().unwrap_or(1))
                 .sum::<usize>();
-            let input_total_w = input_str
-                .chars()
+            let input_total_w = mini
+                .input
+                .chunks()
+                .flat_map(str::chars)
                 .map(|c| c.width().unwrap_or(1))
                 .sum::<usize>();
-            let before_pt = mini.input.slice(0, mini.point);
-            let input_w = before_pt
-                .chars()
+            let input_w = mini
+                .input
+                .chars_in_range(0, mini.point)
                 .map(|c| c.width().unwrap_or(1))
                 .sum::<usize>();
             let cursor_abs = prompt_w + input_w;
@@ -1310,7 +1291,7 @@ impl Renderer {
                 0,
                 y,
                 w,
-                &full,
+                &scratch,
                 Style::plain(theme.fg, theme.bg),
                 view_off,
             );
@@ -1321,7 +1302,7 @@ impl Renderer {
                 .min(w as usize) as u16;
             if mini.mode.shows_inline_completions() && x.saturating_add(4) < w {
                 if mini.candidates.is_empty() {
-                    if !input_str.is_empty() && !mini.mode.is_history_only() {
+                    if !mini.input.is_empty() && !mini.mode.is_history_only() {
                         self.buf.put_str(
                             x,
                             y,
@@ -1331,7 +1312,10 @@ impl Renderer {
                         );
                     }
                 } else if mini.candidates.len() == 1 {
-                    let s = format!(" [{}]", mini.candidates[0].display);
+                    scratch.clear();
+                    scratch.push_str(" [");
+                    scratch.push_str(&mini.candidates[0].display);
+                    scratch.push(']');
                     let fg = if mini.candidates[0].display.ends_with('/')
                         || mini.candidates[0].display == "."
                     {
@@ -1343,7 +1327,7 @@ impl Renderer {
                         x,
                         y,
                         w.saturating_sub(x),
-                        &s,
+                        &scratch,
                         Style {
                             bold: true,
                             ..Style::plain(fg, theme.bg)
@@ -1395,7 +1379,7 @@ impl Renderer {
                         } else if is_first {
                             theme.type_fg
                         } else {
-                            theme.comment_fg
+                            theme.fg
                         };
                         self.buf.put_str(
                             x,
@@ -1424,26 +1408,31 @@ impl Renderer {
             let cx = cursor_abs
                 .saturating_sub(view_off)
                 .min(w.saturating_sub(1) as usize) as u16;
+            self.bottom_scratch = scratch;
             return Some((cx, y));
         }
 
         if let Some(is) = &editor.isearch {
-            let prompt = is.prompt();
+            scratch.clear();
+            is.write_prompt(&mut scratch);
             let fg = if is.failing { theme.error_fg } else { theme.fg };
             self.buf
-                .put_str(0, y, w, &prompt, Style::plain(fg, theme.bg));
-            let cx = prompt
+                .put_str(0, y, w, &scratch, Style::plain(fg, theme.bg));
+            let cx = scratch
                 .chars()
                 .map(|c| c.width().unwrap_or(1))
                 .sum::<usize>()
                 .min(w.saturating_sub(1) as usize) as u16;
+            self.bottom_scratch = scratch;
             return Some((cx, y));
         }
 
         if let Some(qr) = &editor.query_replace {
-            let prompt = qr.prompt();
+            scratch.clear();
+            qr.write_prompt(&mut scratch);
             self.buf
-                .put_str(0, y, w, &prompt, Style::plain(theme.fg, theme.bg));
+                .put_str(0, y, w, &scratch, Style::plain(theme.fg, theme.bg));
+            self.bottom_scratch = scratch;
             return None;
         }
 
@@ -1451,6 +1440,7 @@ impl Renderer {
             self.buf
                 .put_str(0, y, w, msg, Style::plain(theme.fg, theme.bg));
         }
+        self.bottom_scratch = scratch;
         None
     }
 }

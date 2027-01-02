@@ -1,4 +1,6 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -88,9 +90,16 @@ pub const NAME_COL: usize = 35;
 
 /// Format a byte count in human-readable `ls -h` style (base 1024).
 pub fn format_size(bytes: u64) -> String {
+    let mut out = String::new();
+    write_size(&mut out, bytes);
+    out
+}
+
+fn write_size(out: &mut String, bytes: u64) {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
     if bytes < 1024 {
-        return bytes.to_string();
+        let _ = write!(out, "{bytes}");
+        return;
     }
     let mut value = bytes as f64;
     let mut unit = 0usize;
@@ -99,9 +108,9 @@ pub fn format_size(bytes: u64) -> String {
         unit += 1;
     }
     if value >= 10.0 {
-        format!("{value:.0}{}", UNITS[unit])
+        let _ = write!(out, "{value:.0}{}", UNITS[unit]);
     } else {
-        format!("{value:.1}{}", UNITS[unit])
+        let _ = write!(out, "{value:.1}{}", UNITS[unit]);
     }
 }
 
@@ -224,16 +233,15 @@ impl DiredState {
         Ok(())
     }
 
-    fn entry_metadata_matches(&self, entry: &DiredEntry) -> bool {
-        let path = self.dir.join(&entry.name);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+    fn entry_metadata_matches(&self, path: &Path, entry: &DiredEntry) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
         let ft = meta.file_type();
         // Directory-ness follows symlinks (a link to a directory opens as a
         // directory), while mode/size/mtime come from the link itself.
         let resolved_is_dir = if ft.is_symlink() {
-            fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+            fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
         } else {
             ft.is_dir()
         };
@@ -246,7 +254,7 @@ impl DiredState {
             return false;
         }
         if entry.is_symlink {
-            let target = fs::read_link(&path)
+            let target = fs::read_link(path)
                 .ok()
                 .map(|p| p.to_string_lossy().to_string());
             if target != entry.symlink_target {
@@ -261,13 +269,17 @@ impl DiredState {
     pub fn refresh_if_changed(&mut self) -> io::Result<bool> {
         let stamp = file_stamp(&self.dir);
         let dir_changed = stamp != self.dir_stamp;
-        if !dir_changed
-            && self
-                .entries
-                .iter()
-                .all(|entry| self.entry_metadata_matches(entry))
-        {
-            return Ok(false);
+        if !dir_changed {
+            let mut path = self.dir.clone();
+            let unchanged = self.entries.iter().all(|entry| {
+                path.push(&entry.name);
+                let matches = self.entry_metadata_matches(&path, entry);
+                path.pop();
+                matches
+            });
+            if unchanged {
+                return Ok(false);
+            }
         }
 
         let entries = read_directory(&self.dir, self.sort_by, self.sort_reverse, self.show_dotfiles)?;
@@ -321,9 +333,11 @@ impl DiredState {
 
     pub fn render_text(&self) -> String {
         let mut out = format!("  {}:", self.dir.display());
+        out.reserve(self.entries.len().saturating_mul(64));
+        let now = current_unix_secs();
         for e in &self.entries {
             out.push('\n');
-            out.push_str(&format_entry_line(e));
+            write_entry_line(&mut out, e, now);
         }
         out
     }
@@ -409,28 +423,36 @@ pub fn read_directory(
         });
     }
 
-    entries.sort_by(|a, b| {
-        let ord = match sort_by {
-            DiredSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            DiredSort::Mtime => b
-                .mtime_secs
-                .cmp(&a.mtime_secs)
-                .then_with(|| a.name.cmp(&b.name)),
-            DiredSort::Size => b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)),
-            DiredSort::Ext => {
-                let ea = Path::new(&a.name)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                let eb = Path::new(&b.name)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                ea.cmp(eb).then_with(|| a.name.cmp(&b.name))
-            }
-        };
-        if reverse { ord.reverse() } else { ord }
-    });
+    if sort_by == DiredSort::Name {
+        if reverse {
+            entries.sort_by_cached_key(|e| Reverse(e.name.to_lowercase()));
+        } else {
+            entries.sort_by_cached_key(|e| e.name.to_lowercase());
+        }
+    } else {
+        entries.sort_by(|a, b| {
+            let ord = match sort_by {
+                DiredSort::Name => unreachable!(),
+                DiredSort::Mtime => b
+                    .mtime_secs
+                    .cmp(&a.mtime_secs)
+                    .then_with(|| a.name.cmp(&b.name)),
+                DiredSort::Size => b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)),
+                DiredSort::Ext => {
+                    let ea = Path::new(&a.name)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let eb = Path::new(&b.name)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    ea.cmp(eb).then_with(|| a.name.cmp(&b.name))
+                }
+            };
+            if reverse { ord.reverse() } else { ord }
+        });
+    }
 
     let mut all = Vec::with_capacity(entries.len() + 2);
     if let Some(dot) = make_dot_entry(dir, ".") {
@@ -445,6 +467,11 @@ pub fn read_directory(
 
 pub fn format_mode_bits(mode: u32, is_dir: bool, is_symlink: bool) -> String {
     let mut s = String::with_capacity(10);
+    write_mode_bits(&mut s, mode, is_dir, is_symlink);
+    s
+}
+
+fn write_mode_bits(s: &mut String, mode: u32, is_dir: bool, is_symlink: bool) {
     s.push(if is_symlink {
         'l'
     } else if is_dir {
@@ -469,7 +496,6 @@ pub fn format_mode_bits(mode: u32, is_dir: bool, is_symlink: bool) -> String {
         };
         s.push(marker);
     }
-    s
 }
 
 pub fn parse_mode_bits(perms: &str) -> Option<u32> {
@@ -545,11 +571,14 @@ fn localtime_parts(_secs: i64) -> Option<(i64, u32, u32, u32, u32)> {
     None
 }
 
-fn format_mtime(secs: i64) -> String {
-    let now_secs = SystemTime::now()
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn write_mtime(out: &mut String, secs: i64, now_secs: i64) {
     let (year, month, day, hour, min) =
         localtime_parts(secs).unwrap_or_else(|| civil_from_unix(secs));
     const MONTHS: [&str; 12] = [
@@ -557,9 +586,9 @@ fn format_mtime(secs: i64) -> String {
     ];
     let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
     if (now_secs - secs).abs() > 180 * 86_400 {
-        format!("{mon} {day:>2}  {year:>4}")
+        let _ = write!(out, "{mon} {day:>2}  {year:>4}");
     } else {
-        format!("{mon} {day:>2} {hour:02}:{min:02}")
+        let _ = write!(out, "{mon} {day:>2} {hour:02}:{min:02}");
     }
 }
 
@@ -584,17 +613,31 @@ fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32) {
 }
 
 pub fn format_entry_line(entry: &DiredEntry) -> String {
-    let perms = format_mode_bits(entry.mode_bits, entry.is_dir, entry.is_symlink);
-    let date = format_mtime(entry.mtime_secs);
-    let mark = entry.mark.as_char();
-    let size = format_size(entry.size);
-    let display_name = entry.name.clone();
+    let mut out = String::with_capacity(64 + entry.name.len());
+    write_entry_line(&mut out, entry, current_unix_secs());
+    out
+}
+
+fn write_entry_line(out: &mut String, entry: &DiredEntry, now_secs: i64) {
+    out.push(entry.mark.as_char());
+    out.push(' ');
+    write_mode_bits(out, entry.mode_bits, entry.is_dir, entry.is_symlink);
+    out.push(' ');
+    let size_start = out.len();
+    write_size(out, entry.size);
+    let size_len = out.len() - size_start;
+    if size_len < 8 {
+        for _ in size_len..8 {
+            out.push(' ');
+        }
+    }
+    out.push(' ');
+    write_mtime(out, entry.mtime_secs, now_secs);
+    out.push(' ');
+    out.push_str(&entry.name);
     if let Some(target) = &entry.symlink_target {
-        format!(
-            "{mark} {perms} {size:>8} {date} {display_name} -> {target}"
-        )
-    } else {
-        format!("{mark} {perms} {size:>8} {date} {display_name}")
+        out.push_str(" -> ");
+        out.push_str(target);
     }
 }
 

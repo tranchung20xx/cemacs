@@ -122,7 +122,7 @@ fn assert_matches(tb: &TextBuffer, expected: &str) {
 
 #[test]
 fn insert_delete_single_line_start_middle_end() {
-    let mut tb = TextBuffer::from_str("hello world");
+    let mut tb = TextBuffer::from("hello world");
     let mut expected = "hello world".to_string();
 
     tb.insert(0, "X");
@@ -157,7 +157,7 @@ fn insert_delete_single_line_start_middle_end() {
 fn insert_multiline_with_and_without_trailing_newline() {
     for insert_text in ["a\nb\n", "a\nb", "\n", "\nx\n"] {
         for pos in [0, 4, 2, 7] {
-            let mut tb = TextBuffer::from_str("one\ntwo");
+            let mut tb = TextBuffer::from("one\ntwo");
             let mut expected = "one\ntwo".to_string();
             let byte = byte_idx(&expected, pos);
             tb.insert(pos, insert_text);
@@ -165,7 +165,7 @@ fn insert_multiline_with_and_without_trailing_newline() {
             assert_matches(&tb, &expected);
         }
 
-        let mut tb = TextBuffer::from_str("one\ntwo\n");
+        let mut tb = TextBuffer::from("one\ntwo\n");
         let mut expected = "one\ntwo\n".to_string();
         let pos = expected.chars().count();
         tb.insert(pos, insert_text);
@@ -189,7 +189,7 @@ fn delete_ranges_with_newlines_and_whole_buffer() {
     ];
 
     for &(start, end) in cases {
-        let mut tb = TextBuffer::from_str(original);
+        let mut tb = TextBuffer::from(original);
         let mut expected_chars: Vec<char> = original.chars().collect();
         let removed = tb.delete(start, end);
         let expected_removed: String = expected_chars.drain(start..end).collect();
@@ -198,7 +198,7 @@ fn delete_ranges_with_newlines_and_whole_buffer() {
         assert_matches(&tb, &expected);
     }
 
-    let mut tb = TextBuffer::from_str(original);
+    let mut tb = TextBuffer::from(original);
     let removed = tb.delete(0, tb.len_chars());
     assert_eq!(removed, original);
     assert_matches(&tb, "");
@@ -206,7 +206,7 @@ fn delete_ranges_with_newlines_and_whole_buffer() {
     assert_eq!(tb.line_start(0), 0);
     assert_eq!(tb.line_range(0), (0, 0));
 
-    let mut tb = TextBuffer::from_str("a\nb\n");
+    let mut tb = TextBuffer::from("a\nb\n");
     assert_eq!(tb.delete(0, tb.len_chars()), "a\nb\n");
     assert_matches(&tb, "");
 }
@@ -234,7 +234,7 @@ const FRAGMENTS: &[&str] = &[
 #[test]
 fn randomized_insert_delete_matches_string_reference() {
     let mut rng = Lcg(0x1234_5678_9abc_def0);
-    let mut tb = TextBuffer::from_str("");
+    let mut tb = TextBuffer::from("");
     let mut expected: Vec<char> = Vec::new();
     assert_matches(&tb, "");
 

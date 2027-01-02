@@ -1,11 +1,84 @@
 use regex::{Regex, RegexBuilder};
 
-use crate::buffer::str_char_to_byte;
+use crate::buffer::{TextBuffer, str_char_to_byte};
 
 /// Emacs smart-case: only treat a query as case-sensitive when it contains an
 /// uppercase character.
 fn is_smart_case_insensitive(query: &str) -> bool {
     !query.chars().any(char::is_uppercase)
+}
+
+/// Above this buffer size, incremental search finds matches on demand and
+/// keeps only the current match in `matches` (the renderer queries the
+/// visible range separately).
+const EAGER_MATCH_LIMIT: usize = 1_000_000;
+
+#[inline]
+fn text_char_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
+fn find_regex_next(re: &Regex, text: &str, from_char: usize) -> Option<(usize, usize)> {
+    let ascii = text.is_ascii();
+    let from_byte = if ascii {
+        from_char.min(text.len())
+    } else {
+        str_char_to_byte(text, from_char)
+    };
+    let m = re.find(&text[from_byte..])?;
+    let start_byte = from_byte + m.start();
+    let end_byte = from_byte + m.end();
+    if ascii {
+        Some((start_byte, end_byte))
+    } else {
+        let start_char = from_char + text[from_byte..start_byte].chars().count();
+        let end_char = start_char + text[start_byte..end_byte].chars().count();
+        Some((start_char, end_char))
+    }
+}
+
+fn find_regex_last_matching(
+    re: &Regex,
+    text: &str,
+    end_limit: Option<usize>,
+    max_start: Option<usize>,
+) -> Option<(usize, usize)> {
+    let ascii = text.is_ascii();
+    let mut found = None;
+    let mut char_cursor = 0usize;
+    let mut byte_cursor = 0usize;
+    for m in re.find_iter(text) {
+        if m.start() == m.end() {
+            continue;
+        }
+        let (start_char, end_char) = if ascii {
+            (m.start(), m.end())
+        } else {
+            let start = char_cursor + text[byte_cursor..m.start()].chars().count();
+            let end = start + text[m.start()..m.end()].chars().count();
+            char_cursor = end;
+            byte_cursor = m.end();
+            (start, end)
+        };
+        if let Some(limit) = end_limit {
+            if end_char < limit {
+                found = Some((start_char, end_char));
+            } else {
+                break;
+            }
+        } else if let Some(max_start) = max_start {
+            if start_char <= max_start {
+                found = Some((start_char, end_char));
+            } else {
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// Convert sorted, non-overlapping byte ranges in `text` to char ranges in
@@ -86,6 +159,12 @@ impl ISearchState {
 
     pub fn prompt(&self) -> String {
         let mut p = String::new();
+        self.write_prompt(&mut p);
+        p
+    }
+
+    /// Append the prompt to an existing scratch string without allocating.
+    pub fn write_prompt(&self, p: &mut String) {
         if self.failing {
             p.push_str("Failing ");
         }
@@ -100,20 +179,18 @@ impl ISearchState {
             SearchDir::Backward => p.push_str("I-search backward: "),
         }
         p.push_str(&self.query);
-        p
     }
 
     /// True when this search can scan the rope directly without a full
     /// buffer snapshot.
     ///
-    /// This fast path is restricted to case-sensitive ASCII literal queries.
-    /// For such queries the rope matcher and the regex matcher used by
-    /// `recompute` / query-replace are guaranteed to return the same literal
-    /// occurrences. All other queries (regex and smart-case insensitive) use
-    /// `build_regex` so isearch and query-replace share one Unicode smart-case
-    /// folding strategy.
+    /// This fast path is restricted to ASCII literal queries. Case-insensitive
+    /// matching uses bytewise ASCII folding only when the buffer itself is
+    /// ASCII, so it is guaranteed to agree with the regex matcher used by
+    /// query-replace; otherwise `recompute_literal` falls back to the shared
+    /// regex path for Unicode smart-case folding.
     pub fn can_use_rope_search(&self) -> bool {
-        !self.is_regex && self.query.is_ascii() && !is_smart_case_insensitive(&self.query)
+        !self.is_regex && self.query.is_ascii()
     }
 
     fn reset_recompute(&mut self) -> Option<(usize, usize)> {
@@ -185,32 +262,7 @@ impl ISearchState {
         })
     }
 
-    pub fn recompute_literal(
-        &mut self,
-        buf: &crate::buffer::TextBuffer,
-        anchor: usize,
-        advance_same: bool,
-    ) -> Option<usize> {
-        if self.query.is_empty() {
-            self.reset_recompute();
-            return Some(self.origin_point);
-        }
-        let case_insensitive = is_smart_case_insensitive(&self.query);
-        let Some(matches) = buf.find_literal_matches_from(&self.query, 0, case_insensitive) else {
-            // Unsupported by the rope fast path (e.g. non-ASCII case folding):
-            // fall back to the same regex engine query-replace uses.
-            let text = buf.to_string();
-            return self.recompute(&text, anchor, advance_same);
-        };
-        let prev_match = self.reset_recompute();
-        self.select_match(matches, prev_match, anchor, advance_same)
-    }
-
-    pub fn recompute(&mut self, text: &str, anchor: usize, advance_same: bool) -> Option<usize> {
-        let prev_match = self.reset_recompute();
-        if self.query.is_empty() {
-            return Some(self.origin_point);
-        }
+    fn ensure_compiled(&mut self) {
         let needs_compile = !matches!(
             &self.compiled,
             Some(c) if c.query == self.query && c.is_regex == self.is_regex
@@ -225,6 +277,103 @@ impl ISearchState {
                 regex,
             });
         }
+    }
+
+    fn select_single(&mut self, found: Option<(usize, usize)>, wrapped: bool) -> Option<usize> {
+        let Some(m) = found else {
+            self.failing = true;
+            return None;
+        };
+        self.wrapped = wrapped;
+        self.failing = false;
+        self.matches.clear();
+        self.matches.push(m);
+        self.current_idx = Some(0);
+        Some(match self.dir {
+            SearchDir::Forward => m.1,
+            SearchDir::Backward => m.0,
+        })
+    }
+
+    pub fn recompute_literal(
+        &mut self,
+        buf: &TextBuffer,
+        anchor: usize,
+        advance_same: bool,
+    ) -> Option<usize> {
+        if self.query.is_empty() {
+            self.reset_recompute();
+            return Some(self.origin_point);
+        }
+        let case_insensitive = is_smart_case_insensitive(&self.query);
+        if case_insensitive && !buf.is_ascii() {
+            // Non-ASCII smart-case folding needs the shared regex engine.
+            let text = buf.to_string();
+            return self.recompute_incremental(&text, anchor, advance_same);
+        }
+        if buf.len_chars() <= EAGER_MATCH_LIMIT {
+            let Some(matches) =
+                buf.find_literal_matches_from(&self.query, 0, case_insensitive)
+            else {
+                let text = buf.to_string();
+                return self.recompute_incremental(&text, anchor, advance_same);
+            };
+            let prev_match = self.reset_recompute();
+            return self.select_match(matches, prev_match, anchor, advance_same);
+        }
+        let prev_match = self.reset_recompute();
+        let query = self.query.clone();
+        let mut wrapped = false;
+        let found = match self.dir {
+            SearchDir::Forward => {
+                let threshold = if advance_same {
+                    anchor
+                } else {
+                    prev_match.map(|(s, _)| s).unwrap_or(anchor)
+                };
+                match buf.find_literal_from(&query, threshold, case_insensitive) {
+                    Some(m) => Some(m),
+                    None => {
+                        wrapped = true;
+                        buf.find_literal_from(&query, 0, case_insensitive)
+                    }
+                }
+            }
+            SearchDir::Backward => {
+                let find = || {
+                    if advance_same {
+                        buf.find_literal_last_ending_before(&query, anchor, case_insensitive)
+                    } else {
+                        let threshold = prev_match.map(|(s, _)| s).unwrap_or(anchor);
+                        buf.find_literal_last_starting_at_or_before(
+                            &query,
+                            threshold,
+                            case_insensitive,
+                        )
+                    }
+                };
+                match find() {
+                    Some(m) => Some(m),
+                    None => {
+                        wrapped = true;
+                        buf.find_literal_last_starting_at_or_before(
+                            &query,
+                            buf.len_chars(),
+                            case_insensitive,
+                        )
+                    }
+                }
+            }
+        };
+        self.select_single(found, wrapped)
+    }
+
+    pub fn recompute(&mut self, text: &str, anchor: usize, advance_same: bool) -> Option<usize> {
+        let prev_match = self.reset_recompute();
+        if self.query.is_empty() {
+            return Some(self.origin_point);
+        }
+        self.ensure_compiled();
         let raw: Vec<(usize, usize)> = if !self.is_regex
             && !is_smart_case_insensitive(&self.query)
         {
@@ -246,9 +395,114 @@ impl ISearchState {
         self.select_match(matches, prev_match, anchor, advance_same)
     }
 
+    /// Search incrementally, avoiding a full match list on large buffers.
+    pub fn recompute_incremental(
+        &mut self,
+        text: &str,
+        anchor: usize,
+        advance_same: bool,
+    ) -> Option<usize> {
+        if text_char_len(text) <= EAGER_MATCH_LIMIT {
+            return self.recompute(text, anchor, advance_same);
+        }
+        let prev_match = self.reset_recompute();
+        if self.query.is_empty() {
+            return Some(self.origin_point);
+        }
+        self.ensure_compiled();
+        let Some(re) = self.compiled.as_ref().and_then(|c| c.regex.as_ref()) else {
+            self.failing = true;
+            return None;
+        };
+        let (found, wrapped) = match self.dir {
+            SearchDir::Forward => {
+                let threshold = if advance_same {
+                    anchor
+                } else {
+                    prev_match.map(|(s, _)| s).unwrap_or(anchor)
+                };
+                match find_regex_next(re, text, threshold) {
+                    Some(m) => (Some(m), false),
+                    None => (find_regex_next(re, text, 0), true),
+                }
+            }
+            SearchDir::Backward => {
+                let found = if advance_same {
+                    find_regex_last_matching(re, text, Some(anchor), None)
+                } else {
+                    let threshold = prev_match.map(|(s, _)| s).unwrap_or(anchor);
+                    find_regex_last_matching(re, text, None, Some(threshold))
+                };
+                if found.is_some() {
+                    (found, false)
+                } else {
+                    (find_regex_last_matching(re, text, None, Some(usize::MAX)), true)
+                }
+            }
+        };
+        self.select_single(found, wrapped && found.is_some())
+    }
+
+    /// Matches intersecting the visible char range `start..end`, used by the
+    /// renderer so it does not depend on the full match list.
+    pub fn matches_in_range(
+        &self,
+        text: &TextBuffer,
+        start_char: usize,
+        end_char: usize,
+    ) -> Vec<(usize, usize)> {
+        if self.query.is_empty() {
+            return Vec::new();
+        }
+        let ci = is_smart_case_insensitive(&self.query);
+        if !self.is_regex && self.query.is_ascii() && (!ci || text.is_ascii()) {
+            return text
+                .find_literal_matches_in_range(&self.query, start_char, end_char, ci)
+                .unwrap_or_default();
+        }
+        let regex = match &self.compiled {
+            Some(c) if c.query == self.query && c.is_regex == self.is_regex => c.regex.clone(),
+            _ => build_regex(&self.query, self.is_regex),
+        };
+        let Some(re) = regex else {
+            return Vec::new();
+        };
+        let len = text.len_chars();
+        let start = start_char.min(len);
+        let end = end_char.min(len).max(start);
+        let slice = text.slice(start, end);
+        let ascii = slice.is_ascii();
+        let mut out = Vec::new();
+        let mut char_cursor = 0usize;
+        let mut byte_cursor = 0usize;
+        for m in re.find_iter(&slice) {
+            if m.start() == m.end() {
+                continue;
+            }
+            if ascii {
+                out.push((start + m.start(), start + m.end()));
+            } else {
+                let s = start + char_cursor + slice[byte_cursor..m.start()].chars().count();
+                let end = s + slice[m.start()..m.end()].chars().count();
+                char_cursor = end - start;
+                byte_cursor = m.end();
+                out.push((s, end));
+            }
+        }
+        out
+    }
+
     pub fn current_match(&self) -> Option<(usize, usize)> {
         self.current_idx.and_then(|i| self.matches.get(i).copied())
     }
+}
+
+/// Result of a query-replace scan: either a literal rope scan or a request to
+/// use the full-text regex snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferMatch {
+    Literal(Option<(usize, usize)>),
+    Snapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +512,9 @@ pub struct QueryReplaceState {
     pub replacement: String,
     pub current: Option<(usize, usize)>,
     pub replaced_count: usize,
+    /// Optional active-region char bounds `(lo, hi)`. `hi` is updated as
+    /// replacements change the buffer length.
+    pub region: Option<(usize, usize)>,
     regex: Option<Regex>,
 }
 
@@ -270,28 +527,92 @@ impl QueryReplaceState {
             replacement,
             current: None,
             replaced_count: 0,
+            region: None,
             regex,
         }
     }
 
+    pub fn with_region(mut self, region: Option<(usize, usize)>) -> Self {
+        self.region = region;
+        self
+    }
+
     pub fn prompt(&self) -> String {
-        format!(
-            "Query replace {} with {}: (y/n/!/./q)",
-            self.pattern, self.replacement
-        )
+        let mut p = String::new();
+        self.write_prompt(&mut p);
+        p
+    }
+
+    /// Append the prompt to an existing scratch string without allocating.
+    pub fn write_prompt(&self, p: &mut String) {
+        p.push_str("Query replace ");
+        p.push_str(&self.pattern);
+        p.push_str(" with ");
+        p.push_str(&self.replacement);
+        if self.region.is_some() {
+            p.push_str(" in region");
+        }
+        p.push_str(": (y/n/!/./q)");
+    }
+
+    /// Literal rope fast path for query-replace matching. Returns
+    /// `BufferMatch::Snapshot` when the query needs the regex engine/snapshot
+    /// (regexp queries or Unicode smart-case folding on non-ASCII buffers).
+    pub fn find_next_on_buffer(
+        &mut self,
+        buf: &TextBuffer,
+        from: usize,
+    ) -> BufferMatch {
+        if self.is_regex || !self.pattern.is_ascii() {
+            return BufferMatch::Snapshot;
+        }
+        let ci = is_smart_case_insensitive(&self.pattern);
+        if ci && !buf.is_ascii() {
+            return BufferMatch::Snapshot;
+        }
+        let effective_from = match self.region {
+            Some((lo, _)) => from.max(lo),
+            None => from,
+        };
+        let found = buf
+            .find_literal_from(&self.pattern, effective_from, ci)
+            .filter(|&(_, e)| self.region.is_none_or(|(_, hi)| e <= hi));
+        self.current = found;
+        BufferMatch::Literal(found)
     }
 
     pub fn find_next(&mut self, text: &str, from: usize) -> Option<(usize, usize)> {
         let re = self.regex.as_ref()?;
-        let char_len = text.chars().count();
-        let from_char = from.min(char_len);
-        let from_byte = str_char_to_byte(text, from_char);
-        let found = re.find(&text[from_byte..]).map(|m| {
+        let ascii = text.is_ascii();
+        let char_len = text_char_len(text);
+        let (effective_from, end_char) = match self.region {
+            Some((lo, hi)) => (from.max(lo).min(char_len), hi.min(char_len)),
+            None => (from.min(char_len), char_len),
+        };
+        if effective_from > end_char {
+            self.current = None;
+            return None;
+        }
+        let from_byte = if ascii {
+            effective_from
+        } else {
+            str_char_to_byte(text, effective_from)
+        };
+        let end_byte = if ascii {
+            end_char
+        } else {
+            str_char_to_byte(text, end_char)
+        };
+        let found = re.find(&text[from_byte..end_byte]).map(|m| {
             let abs_start = from_byte + m.start();
             let abs_end = from_byte + m.end();
-            let start_char = from_char + text[from_byte..abs_start].chars().count();
-            let end_char = start_char + text[abs_start..abs_end].chars().count();
-            (start_char, end_char)
+            if ascii {
+                (abs_start, abs_end)
+            } else {
+                let start_char = effective_from + text[from_byte..abs_start].chars().count();
+                let end_char = start_char + text[abs_start..abs_end].chars().count();
+                (start_char, end_char)
+            }
         });
         self.current = found;
         found
@@ -308,24 +629,42 @@ impl QueryReplaceState {
         }
     }
 
-    /// Replace every remaining match from `start` to the end of `text` in a
-    /// single pass. Returns the replacement suffix and the number of matches.
+    /// Replace every remaining match from `start` to the end of `text` (or to
+    /// the active region end when `self.region` is set) in a single pass.
+    /// Returns the replacement slice and the number of matches.
     pub fn replace_all_from(&self, text: &str, start: usize) -> Option<(String, usize)> {
         let re = self.regex.as_ref()?;
-        let char_len = text.chars().count();
-        let start = str_char_to_byte(text, start.min(char_len));
-        let rest = &text[start..];
-        let count = re.find_iter(rest).count();
+        let ascii = text.is_ascii();
+        let char_len = text_char_len(text);
+        let (start_char, end_char) = match self.region {
+            Some((lo, hi)) => (start.max(lo).min(char_len), hi.min(char_len)),
+            None => (start.min(char_len), char_len),
+        };
+        let start_char = start_char.min(end_char);
+        let start_byte = if ascii {
+            start_char
+        } else {
+            str_char_to_byte(text, start_char)
+        };
+        let end_byte = if ascii {
+            end_char
+        } else {
+            str_char_to_byte(text, end_char)
+        };
+        let rest = &text[start_byte..end_byte];
         if self.is_regex {
+            let count = re.find_iter(rest).count();
             let replaced = re.replace_all(rest, self.replacement.as_str());
             Some((replaced.into_owned(), count))
         } else {
             let mut out = String::with_capacity(rest.len());
             let mut last = 0usize;
+            let mut count = 0usize;
             for m in re.find_iter(rest) {
                 out.push_str(&rest[last..m.start()]);
                 out.push_str(&self.replacement);
                 last = m.end();
+                count += 1;
             }
             out.push_str(&rest[last..]);
             Some((out, count))

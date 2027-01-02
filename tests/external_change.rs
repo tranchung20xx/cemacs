@@ -78,6 +78,7 @@ fn modified_buffer_warns_and_revert_command_reloads() {
     // M-x revert-buffer reloads from disk and clears modified/conflict.
     ed.handle_key(KeyStroke::meta('x'));
     type_str(&mut ed, "revert-buffer\n");
+    assert!(ed.minibuffer.is_none());
     assert_eq!(ed.active_buffer().text.to_string(), "disk");
     assert!(!ed.active_buffer().modified);
     assert!(!ed.active_buffer().disk_conflict);

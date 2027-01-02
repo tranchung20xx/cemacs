@@ -153,11 +153,6 @@ pub enum Eol {
 pub const SYNTAX_CHECKPOINT_INTERVAL: usize = 64;
 
 #[derive(Debug, Clone)]
-struct CachedLineSyntax {
-    spans: Vec<Span>,
-}
-
-#[derive(Debug, Clone)]
 pub struct Buffer {
     pub id: BufferId,
     pub name: String,
@@ -189,12 +184,14 @@ pub struct Buffer {
     /// `saved_state_id` to compute `modified`.
     state_id: u64,
     saved_state_id: u64,
-    /// Cached highlight spans per logical line; a prefix of the vec is always
-    /// valid after an edit.
-    syntax_cache: Vec<CachedLineSyntax>,
+    /// Flat cached highlight spans for every cached logical line; the spans
+    /// for line `i` live in `syntax_line_ranges[i]`. Storing them contiguously
+    /// avoids one heap allocation per line on large files.
+    syntax_spans: Vec<Span>,
+    syntax_line_ranges: Vec<(u32, u32)>,
     /// Syntect state entering every `SYNTAX_CHECKPOINT_INTERVAL`-th line.
     syntax_checkpoints: Vec<(usize, SyntaxState)>,
-    /// State entering line `syntax_cache.len()` while the cache is sequential.
+    /// State entering line `syntax_line_ranges.len()` while the cache is sequential.
     syntax_frontier: Option<SyntaxState>,
     syntax_mode: ModeId,
     /// Full-buffer string used by isearch/query-replace, built lazily and
@@ -229,7 +226,8 @@ impl Buffer {
             disk_conflict: false,
             state_id: 0,
             saved_state_id: 0,
-            syntax_cache: Vec::new(),
+            syntax_spans: Vec::new(),
+            syntax_line_ranges: Vec::new(),
             syntax_checkpoints: Vec::new(),
             syntax_frontier: None,
             syntax_mode: ModeId::Fundamental,
@@ -279,7 +277,7 @@ impl Buffer {
         let mode = crate::modes::detect_mode(Some(path), &normalized);
         let mut buf = Self::new(id, name);
         buf.path = Some(path.to_path_buf());
-        buf.text = TextBuffer::from_str(&normalized);
+        buf.text = TextBuffer::from(normalized.as_str());
         buf.eol = eol;
         buf.set_major_mode(mode);
         buf.file_stamp = stamp;
@@ -384,7 +382,7 @@ impl Buffer {
     }
 
     pub fn set_content(&mut self, text: &str) {
-        self.text = TextBuffer::from_str(text);
+        self.text = TextBuffer::from(text);
         self.point = 0;
         self.mark = None;
         self.mark_active = false;
@@ -449,7 +447,8 @@ impl Buffer {
 
     /// Discard all cached syntax states (call after replacing text or mode).
     pub fn clear_syntax_cache(&mut self) {
-        self.syntax_cache.clear();
+        self.syntax_spans.clear();
+        self.syntax_line_ranges.clear();
         self.syntax_checkpoints.clear();
         self.syntax_frontier = None;
         self.syntax_mode = self.major_mode;
@@ -467,7 +466,13 @@ impl Buffer {
     /// Invalidate cached syntax after a text edit starting at `pos`.
     fn invalidate_syntax_from(&mut self, pos: usize) {
         let line = self.text.pos_to_line(pos.min(self.text.len_chars()));
-        self.syntax_cache.truncate(line);
+        self.syntax_line_ranges.truncate(line);
+        if let Some(&(i, j)) = self.syntax_line_ranges.last() {
+            self.syntax_spans.truncate(j as usize);
+            debug_assert!(i <= j);
+        } else {
+            self.syntax_spans.clear();
+        }
         self.syntax_checkpoints.retain(|(idx, _)| *idx <= line);
         self.syntax_frontier = None;
         self.search_snapshot = None;
@@ -508,16 +513,16 @@ impl Buffer {
             self.clear_syntax_cache();
         }
         let line = line.min(self.text.line_count().saturating_sub(1));
-        if self.syntax_cache.len() > line {
+        if self.syntax_line_ranges.len() > line {
             return;
         }
         let mut state = match self.syntax_frontier.take() {
             Some(frontier) => frontier,
-            None => self.reconstruct_syntax_state(self.syntax_cache.len()),
+            None => self.reconstruct_syntax_state(self.syntax_line_ranges.len()),
         };
         let mut line_buf = String::new();
-        while self.syntax_cache.len() <= line {
-            let line_idx = self.syntax_cache.len();
+        while self.syntax_line_ranges.len() <= line {
+            let line_idx = self.syntax_line_ranges.len();
             if line_idx.is_multiple_of(SYNTAX_CHECKPOINT_INTERVAL)
                 && self.syntax_checkpoints.last().map(|(i, _)| *i) != Some(line_idx)
             {
@@ -533,7 +538,10 @@ impl Buffer {
                 chars,
                 state,
             );
-            self.syntax_cache.push(CachedLineSyntax { spans });
+            let start = self.syntax_spans.len() as u32;
+            self.syntax_spans.extend(spans);
+            let end = self.syntax_spans.len() as u32;
+            self.syntax_line_ranges.push((start, end));
             state = next_state;
         }
         self.syntax_frontier = Some(state);
@@ -545,7 +553,27 @@ impl Buffer {
     pub fn syntax_spans_at(&mut self, line: usize) -> &[Span] {
         self.ensure_syntax_through(line);
         let line = line.min(self.text.line_count().saturating_sub(1));
-        self.syntax_cache[line].spans.as_slice()
+        let (start, end) = self.syntax_line_ranges[line];
+        &self.syntax_spans[start as usize..end as usize]
+    }
+
+    /// Append text without recording undo/state/modified, shifting marks and
+    /// pins as a normal end-of-buffer insertion would. Used for read-only
+    /// process output buffers (compilation) that must not become user-editable
+    /// or record undo entries.
+    pub fn append_unrecorded(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let pos = self.text.len_chars();
+        self.text.insert(pos, text);
+        self.invalidate_syntax_from(pos);
+        let inserted = text.chars().count();
+        if let Some(m) = self.mark.as_mut() {
+            shift_for_insert(m, pos, inserted);
+        }
+        adjust_positions_for_insert(&mut self.mark_ring, pos, inserted);
+        adjust_pins_for_insert(&mut self.pins, pos, inserted);
     }
 
     pub fn insert(&mut self, pos: usize, s: &str, coalesce: bool) {

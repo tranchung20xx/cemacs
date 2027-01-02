@@ -440,7 +440,7 @@ fn isearch_and_query_replace_share_smart_case_semantics() {
 
     // The rope-literal path falls back to the same regex engine for queries it
     // cannot fold itself (non-ASCII smart-case), matching recompute().
-    let tb = cemacs::buffer::TextBuffer::from_str(text);
+    let tb = cemacs::buffer::TextBuffer::from(text);
     let mut is_lit = ISearchState::new(SearchDir::Forward, false, 0, 0);
     is_lit.query = "école".to_string();
     let lit_pt = is_lit.recompute_literal(&tb, 0, true);

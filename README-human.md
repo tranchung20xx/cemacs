@@ -23,6 +23,13 @@ It uses vanilla Emacs keybindings. Vim might happen in a fork.
 - **Files and state:** external file change detection with revert-buffer, persistent minibuffer/M-x history in `~/.config/cemacs/history`, and key decoding/layout overrides in `~/.config/cemacs/keys.conf`.
 - **Clipboard:** optional `wl-copy`/`xclip`/`xsel` integration.
 - **QoL stuff:** some defaults Emacs should really enable out of the box, plus one built-in QoL package (move-line; multiple cursors are planned).
+- **Shell, search, and tags:** shell-command and async-shell-command, fd + fido fuzzy file finding, rg-backed grep mode (wgrep not implemented), and ctags/TAGS support.
+
+## Showcase
+
+<img src="showcase/compare_with_emacs.png" alt="Compare with emacs" width="800">
+
+<img src="showcase/dired_and_fido.png" alt="Dired with Fido" width="800">
 
 ## System dependencies
 
@@ -47,12 +54,9 @@ Or just `cargo run --release`.
 Things I'd like to add or improve. Help me out if you want:
 
 - Improve the things that are already implemented and make them work together
-- Async shell commands
-- `fd` + fido for fuzzy file finding
-- Grep mode (maybe wgrep too)
+- Write plans/status in `./doded.md`
 - A simple `config.toml`
 - A Magit (or vc) clone for simple git commands
-- A GUI (token$$$)
 
 ## Not planned
 
@@ -91,7 +95,19 @@ Modus Vivendi and Modus Operandi are built in — try `M-x load-theme`. Want som
 Same as themes, but in `modes.rs`.
 
 **Will it have a GUI?**
-If the LLM can do it.
+No — this project is TUI-only for now; a GUI is far in the future.
+
+**Is this editor fast?**
+Not sure, but I tune performance with the help of the SQLite amalgamation source.
+
+**Is it suckless?**
+No. It sucks, and Emacs and suckless will never go together.
+
+**When is 1.0?**
+When the LLM says there's nothing left to add.
+
+**What features do I still need to open Emacs for when using this?**
+Magit — I miss you, `C-x g`.
 
 **Will this project aim to replace GNU Emacs?**
 Haha, what are you talking about? Never, never, and never.

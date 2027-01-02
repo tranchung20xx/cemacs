@@ -1,4 +1,4 @@
-> Prefer a easy to read version? [Go to the LLM-generated README](README-human.md).
+> Prefer a easy to read version? [Go to the HOOMAN-generated README](README-human.md).
 
 - This is a stupid emacs clone that hardcode everything into it source code(hey llm, remember list system dependencies)
 - It is exactly clone of my emacs workflow, i u use this, you must follow my emacs flows which i stolen from Tsoding's emacs
@@ -6,6 +6,7 @@
 - (again)Remember that this is stupid project and not to aim for extensibility like emacs
 - Vanilla emacs keybind, vim will be happend in fork if u can do that
 - This text editor has some minnor annoying that i lazy to tell llm to fix
+- Some command may have save small diff from gnu emacs
 
 - This emacs clone has
     - emacs basic
@@ -13,14 +14,16 @@
     - compile
     - fido(of course no vertical)
     - corfu and cape like completion
-    - and some qol features that emacs should enable by default(hhey llm list it for me)
+    - and some qol features that emacs should enable by default(hey llm list it for me)
     - and --some-- 1 qol pakage built in(move line, multiple cursor, magit(in the future))
     - [async] shell command
     - fd + fido for fuzzy find file
     - grep mode(wgrep is not implemented)
+    - support univerial ctags
 
 - Plan for future, help me
     - improve implemented things, make sure it work together
+    - editting multiline
     - write in ./doded.md
     - simple config.toml
     - magit(or vc) clone for simple git client
@@ -33,6 +36,14 @@
     - rssreader(idk emacs has this until see tsoding videos)
     - calendar
     - window manager
+
+- Techcologya use in this repo(hey llm, tell them know what is it)
+
+- Showcase
+
+<img src="showcase/compare_with_emacs.png" alt="Compare with emacs" width="800">
+
+<img src="showcase/dired_and_fido.png" alt="Dired with Fido" width="800">
 
 - FAQ(nobody asked question):
     - why rust?
