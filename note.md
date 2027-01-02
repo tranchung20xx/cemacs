@@ -125,6 +125,8 @@
 - find some tricks apply by other popular text editor and tell what to apply
 - command line in region also unmark the region
 - make region command action work in minibuffer
+- fix the C-x C-j in completion window go to cwd instead of buffer directory
+- [x] add two face crate to have more syntect also replace the toml definition in ./assets/
 
 - continue optimizing text editor raw performance, using sqlite-amalgamation.c, focus on ropey and syntect
 - [~] multiple cursors (removed previous implementation; deferred to do later) find a crate to reduce the work

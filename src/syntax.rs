@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 
 use syntect::easy::ScopeRegionIterator;
-use syntect::dumps::from_binary;
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxDefinition, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 
 use crate::modes::{ModeId, Span, TokenKind};
 
@@ -45,14 +44,9 @@ fn syntax_reference(set: &SyntaxSet, mode: ModeId) -> &syntect::parsing::SyntaxR
 
 pub fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SET.get_or_init(|| {
-        let mut builder = SyntaxSet::load_defaults_newlines().into_builder();
-        // Precompiled from assets/syntaxes/TOML.sublime-syntax to avoid the
-        // yaml-load dependency (and yaml-rust/linked-hash-map) at runtime.
-        let toml: SyntaxDefinition = from_binary(include_bytes!("../assets/syntaxes/TOML.syntax.bin"));
-        builder.add(toml);
-        builder.build()
-    })
+    // two-face bundles syntect's default newline syntaxes plus extra grammars
+    // such as TOML, Dockerfile, and TypeScript without runtime YAML loading.
+    SET.get_or_init(two_face::syntax::extra_newlines)
 }
 
 fn scope(s: &str) -> Option<Scope> {
@@ -93,6 +87,7 @@ fn scope_rules() -> &'static [ScopeRule] {
         add("support.class", TokenKind::Type);
         add("markup.heading", TokenKind::Heading);
         add("entity.name.section", TokenKind::Heading);
+        add("entity.name.table", TokenKind::Heading);
         add("meta.preprocessor", TokenKind::Preprocessor);
         drop(add);
         rules

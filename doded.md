@@ -69,6 +69,7 @@ Legend: `[x]` done · `[~]` partially done · `[ ]` not started
 - [x] **#109** `Tab` in shell-command, async-shell-command, compile, and grep minibuffer prompts completes file paths against the focused buffer directory without requiring `./` (`note.md` #123).
 - [x] **#110** minibuffer `C-y` syncs with the system clipboard and minibuffer supports `UndoLog` undo/redo (`C-/` / `C-_`, `C-?`) plus mark/region kill/copy (`C-SPC`, `C-w`, `M-w`) (`note.md` #120 & #121).
 - [x] **#111** programming modes indent the current line or active region on `TAB` (`indent-for-tab-command`) (`note.md` #105).
+- [x] **#112** added the `two-face` crate and switched `syntax_set()` to its extra Syntect syntax set (TOML, TypeScript, Dockerfile, and more), removing the bundled `assets/syntaxes/TOML` grammar and precompiled dump.
 
 ## In progress / partial (ranked)
 

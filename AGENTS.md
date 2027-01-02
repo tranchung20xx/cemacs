@@ -10,3 +10,4 @@
 - all minibuffer prompt that have same type will same
 - fix all cargo, clippy, ... warning
 - tests in tests/, source file in src/
+- if update readme, compress size of showcase assets to smallest that can view

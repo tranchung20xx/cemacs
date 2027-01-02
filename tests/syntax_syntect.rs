@@ -153,7 +153,7 @@ fn builtin_state_switching_to_and_from_syntect_is_safe() {
 }
 
 #[test]
-fn embedded_toml_dump_is_loadable_and_highlights_utf8() {
+fn two_face_toml_highlights_utf8() {
     let line = "name = \"日本\" # 注";
     let strings = kinds_slices(ModeId::Toml, line, TokenKind::String);
     assert_eq!(strings, vec!["\"日本\""]);
